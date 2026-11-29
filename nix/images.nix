@@ -52,13 +52,6 @@ let
   inherit (rustModule) rustToolchain;
 
   toolchainsUsrPackages = lib.concatMap (m: m.usrPackages) toolchainModules;
-  toolchainsStoreDeps = lib.unique (
-    lib.concatMap (m: m.storeDeps) toolchainModules
-    ++ [
-      inputs.nixpkgs.outPath
-      inputs.rust-overlay.outPath
-    ]
-  );
   toolchainsPathSegments = lib.concatMap (m: m.pathSegments) toolchainModules;
   toolchainsCacheEnv = lib.foldl' (acc: m: acc // m.cacheEnv) { } toolchainModules;
   toolchainsDevEnv = lib.foldl' (acc: m: acc // m.devEnv) { } toolchainModules;
@@ -73,9 +66,17 @@ let
   layers = import ./layers.nix {
     inherit
       pkgs
+      lib
+      inputs
       nix2container
       foundation
-      toolchainsStoreDeps
+      cToolchain
+      goToolchain
+      pythonToolchain
+      nodejsToolchain
+      nixLangToolchain
+      formatsToolchain
+      rustModule
       agents
       editor
       runtime
@@ -647,7 +648,6 @@ let
   excludedGraphRootsJson = builtins.toJSON (
     map toString (
       [
-        configFile
         usrRoot
         filesystemRoot
       ]
@@ -660,7 +660,6 @@ let
       {
         __structuredAttrs = true;
         exportReferencesGraph.graph = [
-          configFile
           usrRoot
           filesystemRoot
         ]
@@ -767,8 +766,6 @@ let
         filesystemRoot
         nixDatabase
       ];
-      deps = [ configFile ];
-      ignore = configFile;
       layers = layers.imageLayers;
       metadata.created_by = "devcontainers.nix top layer";
     })
@@ -807,6 +804,7 @@ let
         tmpdir="$TMPDIR/skopeo"
         mkdir -p "$tmpdir" "$out"
         skopeo --tmpdir "$tmpdir" --insecure-policy copy \
+          --dest-compress-format zstd \
           nix:${image} "oci:$out:latest"
         python3 ${../tests/check_oci_layout.py} "$out" --cache-layout ${../data/cache-layout.json}
       '';

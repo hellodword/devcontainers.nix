@@ -24,7 +24,6 @@ let
 in
 {
   inherit usrPackages cacheEnv devEnv;
-  storeDeps = usrPackages;
   pathSegments = [
     "/home/vscode/.local/share/uv/bin"
     "/home/vscode/.local/share/python/bin"

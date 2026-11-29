@@ -42,13 +42,6 @@ tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/devcontainer-load.XXXXXX")"
 trap 'rm -rf -- "$tmpdir"' EXIT
 
 printf 'Loading %s from %s:%s\n' "$target_ref" "$OCI_DIR" "$tag"
-if skopeo --tmpdir "$tmpdir" --insecure-policy copy \
-  "oci:${OCI_DIR}:${tag}" \
-  "docker-daemon:${target_ref}"; then
-  exit 0
-fi
-
-printf 'Direct docker-daemon copy unavailable; streaming via docker-archive...\n' >&2
 archive="$tmpdir/image.tar"
 skopeo --tmpdir "$tmpdir" --insecure-policy copy \
   "oci:${OCI_DIR}:${tag}" \

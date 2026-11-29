@@ -6,6 +6,7 @@ let
   antigravity-cli = inputs.llm-agents.packages.${system}.antigravity-cli;
 in
 {
+  inherit codex opencode;
   ossPackages = [
     codex
     opencode

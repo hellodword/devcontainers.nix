@@ -31,19 +31,5 @@ in
 {
   inherit usrPackages cacheEnv devEnv;
   typescriptPkg = pkgs.typescript;
-  storeDeps = [
-    nodePkg
-    pkgs.corepack
-    corepackCli
-    pkgs.pnpm
-    pkgs.yarn
-    pkgs.typescript
-    pkgs.typescript-language-server
-    pkgs.eslint
-    pkgs.node-gyp
-    pkgs.vue-language-server
-    pkgs.tailwindcss-language-server
-    pkgs.stylelint
-  ];
   pathSegments = [ "/home/vscode/.local/share/pnpm" ];
 }

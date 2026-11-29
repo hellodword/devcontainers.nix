@@ -25,6 +25,5 @@ let
 in
 {
   inherit usrPackages cacheEnv devEnv;
-  storeDeps = usrPackages;
   pathSegments = [ "/home/vscode/.local/share/go/bin" ];
 }

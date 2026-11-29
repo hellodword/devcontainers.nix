@@ -9,7 +9,6 @@ let
   shellAndArchivePackages = with pkgs; [
     bashInteractive
     bash-completion
-    glibcLocales
     coreutils
     findutils
     gnused
@@ -71,13 +70,16 @@ let
 
   wrappedNix = import ./gvisor-pty-shim.nix { inherit pkgs; };
 
-  containerAndNixPackages = with pkgs; [
+  cliContainerPackages = with pkgs; [
     just
     docker-client
     docker-buildx
     docker-compose
     docker-credential-helpers
     wrappedNix
+  ];
+
+  nixIndexUsrPackages = with pkgs; [
     nix-index-with-db
     comma-with-db
   ];
@@ -89,7 +91,19 @@ let
     noto-fonts-color-emoji
   ];
 
-  linuxRuntimePackages = [
+  runtimeUsrPackages = [
+    pkgs.glibcLocales
+    pkgs.getent
+    pkgs.ncurses
+    pkgs.shared-mime-info
+    (lib.getBin pkgs.glib)
+    pkgs.dbus
+    pkgs.tini
+    pkgs.fontconfig
+  ]
+  ++ fontPackages;
+
+  runtimeLayerPackages = [
     pkgs.glibc
     pkgs.stdenv.cc.cc.lib
     pkgs.nix-ld
@@ -107,20 +121,9 @@ let
   ]
   ++ fontPackages;
 
-  usrPackages =
-    shellAndArchivePackages
-    ++ vcsAndNetworkPackages
-    ++ containerAndNixPackages
-    ++ [
-      pkgs.getent
-      pkgs.ncurses
-      pkgs.shared-mime-info
-      (lib.getBin pkgs.glib)
-      pkgs.dbus
-      pkgs.tini
-      pkgs.fontconfig
-    ]
-    ++ fontPackages;
+  cliUsrPackages = shellAndArchivePackages ++ vcsAndNetworkPackages ++ cliContainerPackages;
+
+  usrPackages = runtimeUsrPackages ++ cliUsrPackages ++ nixIndexUsrPackages;
 
   defaultFontsConf = pkgs.writeText "fc-52-devcontainer-default-fonts.conf" ''
     <?xml version='1.0'?>
@@ -173,14 +176,13 @@ let
     ln -s ${defaultFontsConf} "$out/etc/fonts/conf.d/52-devcontainer-default-fonts.conf"
   '';
 
-  storeDeps = lib.unique (
-    usrPackages
-    ++ linuxRuntimePackages
-    ++ [
-      fontsConf
-      defaultFontsConf
-    ]
-  );
+  extraStoreObjects = [
+    fontconfigOut
+    fontsConf
+    defaultFontsConf
+  ];
+
+  storeDeps = lib.unique (usrPackages ++ runtimeLayerPackages ++ extraStoreObjects);
 
   nixpkgsCacheKey =
     if inputs.nixpkgs ? rev then
@@ -392,6 +394,11 @@ in
   inherit
     wrappedNix
     usrPackages
+    runtimeLayerPackages
+    runtimeUsrPackages
+    extraStoreObjects
+    cliUsrPackages
+    nixIndexUsrPackages
     storeDeps
     fontsRoot
     baseEnv

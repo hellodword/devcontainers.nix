@@ -37,7 +37,11 @@ let
   };
 in
 {
-  inherit usrPackages cacheEnv devEnv;
-  storeDeps = usrPackages ++ storeOnly;
+  inherit
+    usrPackages
+    storeOnly
+    cacheEnv
+    devEnv
+    ;
   pathSegments = [ ];
 }

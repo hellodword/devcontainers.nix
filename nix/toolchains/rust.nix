@@ -40,13 +40,5 @@ in
     cacheEnv
     devEnv
     ;
-  storeDeps = [
-    rustToolchain
-    pkgs.cargo-nextest
-    pkgs.cargo-edit
-    pkgs.cargo-audit
-    pkgs.rustup
-    rustupCli
-  ];
   pathSegments = [ "/home/vscode/.local/share/cargo/bin" ];
 }
