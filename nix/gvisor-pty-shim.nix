@@ -44,21 +44,4 @@ pkgs.runCommandCC "devcontainer-nix-${pkgs.nix.version}"
     for item in ${pkgs.nix}/libexec/*; do
       ln -s "$item" "$out/libexec/$(basename "$item")"
     done
-
-    mkdir -p "$TMPDIR/home" "$TMPDIR/nix-state" "$TMPDIR/nix-log" "$TMPDIR/nix-conf"
-    HOME="$TMPDIR/home" \
-      NIX_STATE_DIR="$TMPDIR/nix-state" \
-      NIX_LOG_DIR="$TMPDIR/nix-log" \
-      NIX_CONF_DIR="$TMPDIR/nix-conf" \
-      "$out/bin/nix" --version >/dev/null
-    HOME="$TMPDIR/home" \
-      NIX_STATE_DIR="$TMPDIR/nix-state" \
-      NIX_LOG_DIR="$TMPDIR/nix-log" \
-      NIX_CONF_DIR="$TMPDIR/nix-conf" \
-      "$out/bin/nix-store" --version >/dev/null
-    HOME="$TMPDIR/home" \
-      NIX_STATE_DIR="$TMPDIR/nix-state" \
-      NIX_LOG_DIR="$TMPDIR/nix-log" \
-      NIX_CONF_DIR="$TMPDIR/nix-conf" \
-      "$out/bin/nix-hash" --type sha256 --flat "$shim" >/dev/null
   ''

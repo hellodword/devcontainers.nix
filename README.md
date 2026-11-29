@@ -4,18 +4,18 @@ Modular Nix/OCI development container image (`ghcr.io/hellodword/devcontainers-d
 
 ## Capabilities
 
-| Aspect                            | Configuration                                                                                                                 |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Default user & workdir            | `vscode` (`1000:1000`), `/workspaces` (`01777`)                                                                               |
-| Entrypoint & supervisor           | `/usr/bin/devcontainer-entrypoint` (`tini -g`)                                                                                |
-| Shell, VCS, network & Nix CLI     | `bash`, `git`, `ssh`, `gpg`, `jq`, `rg`, `fd`, `just`, `docker`, `nix`, `devpkg`                                              |
-| Agent CLIs in `/usr/bin`          | `codex`, `opencode`, `agy`                                                                                                    |
-| Language toolchains in `/usr/bin` | C/C++ (`gcc`, `ccache`, `cmake`, `ninja`), Rust **Nightly**, Go, Python, Node.js/TypeScript, Nix, Protobuf                    |
-| Offline VS Code extensions        | 26 extensions + read-only `Machine/settings.json`                                                                             |
-| `devcontainer.metadata` label     | `init`, `overrideCommand`, `.devcontainer` read-only mount, `postCreate` / `postStart` lifecycle tasks                        |
-| Declarative cache contract        | `data/cache-layout.json`, `lib.cacheLayout`, `packages.x86_64-linux.cache-layout`, OCI label `devcontainers.nix.cache-layout` |
-| Native Wayland forwarding         | `devcontainer-gui-env` + `wayland-info`                                                                                       |
-| GitHub CLI (`gh`)                 | Omitted by design                                                                                                             |
+| Aspect                            | Configuration                                                                                                  |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Default user & workdir            | `vscode` (`1000:1000`), `/workspaces` (`01777`)                                                                |
+| Entrypoint & supervisor           | `/usr/bin/devcontainer-entrypoint` (`tini -g`)                                                                 |
+| Shell, VCS, network & Nix CLI     | `bash`, `git`, `ssh`, `gpg`, `jq`, `rg`, `fd`, `just`, `docker`, `nix`, `devpkg`                               |
+| Agent CLIs in `/usr/bin`          | `codex`, `opencode`, `agy`                                                                                     |
+| Language toolchains in `/usr/bin` | C/C++ (`gcc`, `ccache`, `cmake`, `ninja`), Rust **Nightly**, Go, Python, Node.js LTS/TypeScript, Nix, Protobuf |
+| Offline VS Code extensions        | 26 extensions + read-only `Machine/settings.json`                                                              |
+| `devcontainer.metadata` label     | `init`, `overrideCommand`, `.devcontainer` read-only mount, `devcontainer-tasks` (`postCreate` / `postStart`)  |
+| Declarative cache contract        | `data/cache-layout.json` and OCI label `devcontainers.nix.cache-layout`                                        |
+| Native Wayland forwarding         | `devcontainer-gui-env` + `wayland-info`                                                                        |
+| GitHub CLI (`gh`)                 | Omitted by design                                                                                              |
 
 > **Rust toolchain channel**: The image provides the **Rust Nightly** toolchain by default (`rustc`, `cargo`, `rust-src`, `rustfmt`, `clippy`, `rust-analyzer`, alongside `rustup`). Projects targeting Rust Stable or a pinned compiler release declare a `rust-toolchain.toml` in the repository root or provide a pinned toolchain through a project `flake.nix` `devShell`; see [docs/packages-and-devshell.md](docs/packages-and-devshell.md).
 
@@ -45,10 +45,10 @@ Load the built image directly into the local Docker daemon:
 nix run .#load
 ```
 
-Query the declarative cache layout contract via Nix or OCI image metadata:
+Query the declarative cache layout contract via the repository file or OCI image metadata:
 
 ```bash
-nix eval --json .#lib.cacheLayout
+jq . data/cache-layout.json
 docker image inspect --format '{{ index .Config.Labels "devcontainers.nix.cache-layout" }}' ghcr.io/hellodword/devcontainers-dev:latest | jq .
 ```
 

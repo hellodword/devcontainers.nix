@@ -76,10 +76,10 @@ Pair it with `.devcontainer/devcontainer.json`:
 }
 ```
 
-`devcontainer-set-user-id` updates `/etc/passwd` and `/etc/group`, migrates ownership of `/home/vscode`, `/var/lib/devcontainer`, `/var/cache/devcontainer-nix`, `/run/user/<uid>`, and `/nix/var/nix`, and leaves `/nix/store` package files untouched in lower layers so builds complete in seconds without layer duplication.
+`devcontainer-set-user-id` updates `/etc/passwd` and `/etc/group`, migrates ownership of `/home/vscode`, `/var/lib/devcontainer`, `/var/cache/devcontainer-nix`, `/run/user/<uid>`, and `/nix/var/nix`, preserves the base image's `org.opencontainers.image.revision` label on derived containers (`docker inspect <container> --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'`), and leaves `/nix/store` package files untouched in lower layers so builds complete in seconds without layer duplication.
 
-Automated tooling can compute a deterministic local tag key from the base manifest digest, target IDs, and helper protocol version (`devcontainer-set-user-id --version`, currently `devcontainer-set-user-id 1`):
+Automated tooling can compute a deterministic local tag key from the base manifest digest and target IDs:
 
 ```text
-sha256("<base_manifest_digest>:<uid>:<gid>:<helper_version>")
+sha256("<base_manifest_digest>:<uid>:<gid>")
 ```

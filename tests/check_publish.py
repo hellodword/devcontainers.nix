@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import io
 import json
@@ -21,6 +20,8 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
+from compression import zstd
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -34,7 +35,7 @@ def sha256_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def make_gzip_layer(files: dict[str, bytes]) -> tuple[bytes, str]:
+def make_zstd_layer(files: dict[str, bytes]) -> tuple[bytes, str]:
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
         for name, content in sorted(files.items()):
@@ -47,13 +48,16 @@ def make_gzip_layer(files: dict[str, bytes]) -> tuple[bytes, str]:
             tf.addfile(info, io.BytesIO(content))
     uncompressed = tar_buf.getvalue()
     diff_id = sha256_bytes(uncompressed)
-    gz_buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=gz_buf, mode="wb", mtime=1) as gz:
-        gz.write(uncompressed)
-    return gz_buf.getvalue(), diff_id
+    return zstd.compress(uncompressed), diff_id
 
 
-def build_synthetic_oci_layout(dest: Path, marker: str = "v1") -> dict[str, str]:
+def build_synthetic_oci_layout(
+    dest: Path,
+    *,
+    commit_sha: str,
+    dirty: str = "false",
+    marker: str = "v1",
+) -> dict[str, str]:
     blobs = dest / "blobs" / "sha256"
     blobs.mkdir(parents=True, exist_ok=True)
     (dest / "oci-layout").write_text(
@@ -65,20 +69,20 @@ def build_synthetic_oci_layout(dest: Path, marker: str = "v1") -> dict[str, str]
         (blobs / digest.split(":", 1)[1]).write_bytes(raw)
         return {"digest": digest, "size": len(raw)}
 
-    base_gz, base_diff = make_gzip_layer(
+    base_zst, base_diff = make_zstd_layer(
         {"nix/store/base": f"base-{marker}\n".encode()}
     )
     base_desc = {
-        **write_blob(base_gz),
-        "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+        **write_blob(base_zst),
+        "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
     }
 
-    top_gz, top_diff = make_gzip_layer(
+    top_zst, top_diff = make_zstd_layer(
         {"etc/release-marker": f"latest-{marker}\n".encode()}
     )
     top_desc = {
-        **write_blob(top_gz),
-        "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+        **write_blob(top_zst),
+        "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
     }
     config_obj = {
         "created": "1970-01-01T00:00:01Z",
@@ -88,6 +92,11 @@ def build_synthetic_oci_layout(dest: Path, marker: str = "v1") -> dict[str, str]
             "User": "vscode",
             "WorkingDir": "/workspaces",
             "Env": ["PATH=/usr/bin"],
+            "Labels": {
+                "org.opencontainers.image.revision": commit_sha,
+                "org.opencontainers.image.version": commit_sha[:7],
+                "devcontainers.nix.dirty": dirty,
+            },
         },
         "rootfs": {
             "type": "layers",
@@ -258,12 +267,6 @@ def verify_publish_state_machine(
         real_digests = publish_mod.parse_local_oci_digests(real_oci_dir.resolve())
         assert set(real_digests) == {"latest"}, real_digests
 
-    oci_v1 = work_dir / "oci-v1"
-    oci_v2 = work_dir / "oci-v2"
-    digests_v1 = build_synthetic_oci_layout(oci_v1, marker="v1")
-    digests_v2 = build_synthetic_oci_layout(oci_v2, marker="v2")
-    assert digests_v1["latest"] != digests_v2["latest"]
-
     bare_remote = work_dir / "upstream.git"
     clone_dir = work_dir / "clone"
     bare_remote.mkdir()
@@ -275,9 +278,78 @@ def verify_publish_state_machine(
     sha1 = commit_synthetic(clone_dir, "rev.txt", "1\n", "commit 1")
     git_cmd(clone_dir, "push", "--quiet", "origin", "master")
 
+    oci_v1 = work_dir / "oci-v1"
+    digests_v1 = build_synthetic_oci_layout(oci_v1, commit_sha=sha1, marker="v1")
+
+    oci_dirty = work_dir / "oci-dirty"
+    build_synthetic_oci_layout(oci_dirty, commit_sha=sha1, dirty="true", marker="dirty")
+    oci_wrong_rev = work_dir / "oci-wrong-rev"
+    build_synthetic_oci_layout(
+        oci_wrong_rev, commit_sha="0" * 40, dirty="false", marker="wrong-rev"
+    )
+
     with local_oci_registry(work_dir) as registry_addr:
         repo_name = "hellodword/devcontainers-dev"
         summary_md = work_dir / "summary-1.md"
+
+        # 0. Reject dirty OCI build and mismatched revision label before touching remote registry.
+        dirty_res = subprocess.run(
+            [
+                str(publish_bin),
+                "--oci-dir",
+                str(oci_dirty),
+                "--registry",
+                registry_addr,
+                "--repository",
+                repo_name,
+                "--commit-sha",
+                sha1,
+                "--git-remote",
+                str(bare_remote),
+                "--flake-lock",
+                str(REPO_ROOT / "flake.lock"),
+                "--tls-verify",
+                "false",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert dirty_res.returncode != 0, "Expected dirty OCI build to be rejected"
+        assert "Refusing to publish dirty OCI build" in dirty_res.stderr, (
+            dirty_res.stderr
+        )
+
+        wrong_rev_res = subprocess.run(
+            [
+                str(publish_bin),
+                "--oci-dir",
+                str(oci_wrong_rev),
+                "--registry",
+                registry_addr,
+                "--repository",
+                repo_name,
+                "--commit-sha",
+                sha1,
+                "--git-remote",
+                str(bare_remote),
+                "--flake-lock",
+                str(REPO_ROOT / "flake.lock"),
+                "--tls-verify",
+                "false",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert wrong_rev_res.returncode != 0, (
+            "Expected mismatched revision OCI build to be rejected"
+        )
+        assert "org.opencontainers.image.revision" in wrong_rev_res.stderr, (
+            wrong_rev_res.stderr
+        )
 
         # 1. Initial publish & exact digest preservation across :sha-<commit> and :latest.
         res1 = run_publish_cli(
@@ -384,6 +456,9 @@ def verify_publish_state_machine(
         # 4. Digest conflict protection: pre-seed sha-<sha2> with v1 digest, attempt to publish v2 -> abort.
         sha2 = commit_synthetic(clone_dir, "rev.txt", "2\n", "commit 2")
         git_cmd(clone_dir, "push", "--quiet", "origin", "master")
+        oci_v2 = work_dir / "oci-v2"
+        digests_v2 = build_synthetic_oci_layout(oci_v2, commit_sha=sha2, marker="v2")
+        assert digests_v1["latest"] != digests_v2["latest"]
         subprocess.run(
             [
                 "skopeo",
@@ -434,12 +509,14 @@ def verify_publish_state_machine(
         sha_new = commit_synthetic(clone_dir, "rev.txt", "4-new\n", "commit 4 new")
         git_cmd(clone_dir, "push", "--quiet", "origin", "master")
         assert git_cmd(bare_remote, "rev-parse", "refs/heads/master") == sha_new
+        oci_old = work_dir / "oci-old"
+        build_synthetic_oci_layout(oci_old, commit_sha=sha_old, marker="v3-old")
 
         res_stale = run_publish_cli(
             publish_bin,
             [
                 "--oci-dir",
-                str(oci_v2),
+                str(oci_old),
                 "--registry",
                 registry_addr,
                 "--repository",
@@ -468,9 +545,6 @@ def verify_authenticated_skopeo_login_and_publish(
     htpasswd_entry = (
         "ci-actor:$2b$05$7/jFoEubo.eVjJ8ADU10iOl5dFwtfGLFyR0vBDf5km9KoEUVdGJ42"
     )
-    oci_auth = work_dir / "oci-auth"
-    digests = build_synthetic_oci_layout(oci_auth, marker="auth-v1")
-
     bare_remote = work_dir / "auth-upstream.git"
     clone_dir = work_dir / "auth-clone"
     bare_remote.mkdir()
@@ -480,6 +554,9 @@ def verify_authenticated_skopeo_login_and_publish(
     git_cmd(clone_dir, "remote", "add", "origin", str(bare_remote))
     sha = commit_synthetic(clone_dir, "rev.txt", "auth\n", "auth commit")
     git_cmd(clone_dir, "push", "--quiet", "origin", "master")
+
+    oci_auth = work_dir / "oci-auth"
+    digests = build_synthetic_oci_layout(oci_auth, commit_sha=sha, marker="auth-v1")
 
     with local_oci_registry(
         work_dir / "auth-reg", htpasswd_line=htpasswd_entry

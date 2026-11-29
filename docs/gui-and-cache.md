@@ -25,7 +25,7 @@ docker run --rm -it \
 
 ### Container Discovery and Diagnostics
 
-During container startup and the `postStart` task (`gui-env-refresh`), `devcontainer-gui-env refresh` scans `WAYLAND_DISPLAY`, `/run/user/<uid>`, `/tmp/user/<uid>`, and `/tmp` for valid Wayland sockets and writes `/run/user/<uid>/devcontainer-gui-env.sh` (`XDG_SESSION_TYPE=wayland`, `GDK_BACKEND=wayland,x11`, `QT_QPA_PLATFORM=wayland;xcb`, `SDL_VIDEODRIVER=wayland`, `MOZ_ENABLE_WAYLAND=1`, `NIXOS_OZONE_WL=1`). Interactive and login shells source this fragment automatically.
+During container startup and the `postStart` lifecycle phase (`devcontainer-task-runner run postStart`, task key `devcontainer-tasks`), `devcontainer-gui-env refresh` scans `WAYLAND_DISPLAY`, `/run/user/<uid>`, `/tmp/user/<uid>`, and `/tmp` for valid Wayland sockets and writes `/run/user/<uid>/devcontainer-gui-env.sh` (`WAYLAND_DISPLAY` when a valid socket is discovered, `XDG_SESSION_TYPE=wayland`, `GDK_BACKEND=wayland,x11`, `QT_QPA_PLATFORM=wayland;xcb`, `SDL_VIDEODRIVER=wayland`, `CLUTTER_BACKEND=wayland`, `MOZ_ENABLE_WAYLAND=1`, `NIXOS_OZONE_WL=1`). Interactive and login shells source this fragment automatically.
 
 Inspect active GUI forwarding inside the container:
 
@@ -91,7 +91,7 @@ Expose the NixOS host `/nix/store` read-only to local containers on `172.17.0.1:
 
 ### Cache Reclamation CLI (`devcontainer-runtime prune-caches`)
 
-`devcontainer-runtime prune-caches` reads `/usr/share/devcontainer/cache-layout.json` inside an isolated `--rm --network none` container to reclaim expired and over-quota entries across all declared cache pools (see [docs/security-and-sharing.md](security-and-sharing.md)):
+`devcontainer-runtime prune-caches` reads its bundled runtime `cache-layout.json` (matching [`data/cache-layout.json`](../data/cache-layout.json), overridable via `--cache-layout`) inside an isolated `--rm --network none` container to reclaim expired and over-quota entries across all declared cache pools (see [docs/security-and-sharing.md](security-and-sharing.md)):
 
 ```bash
 image="ghcr.io/hellodword/devcontainers-dev:latest"
@@ -132,14 +132,10 @@ nix run .#nix-cache -- install
 
 ## OCI Layers and Digest Preservation
 
-`nix build .#oci` produces a 7-layer OCI Image Layout directory (`index.json` targeting `latest`):
+`nix build .#oci` produces a `zstd`-compressed fine-grained OCI Image Layout directory (`index.json` targeting `latest`, within a `45..95` layer budget):
 
-1. **Layer 1**: Foundation utilities, FHS loader, locales, fonts, and `nix`
-2. **Layer 2**: Five language toolchains + `ccache`, Nix language tools, formatters, `nixpkgs`, and `rust-overlay`
-3. **Layer 3**: Open-source coding-agent CLIs (`codex`, `opencode`)
-4. **Layer 4**: `antigravity-cli` (`agy`)
-5. **Layer 5**: 25 open-source VS Code extensions and lifecycle task helpers
-6. **Layer 6**: `ms-python.vscode-pylance`
-7. **Layer 7 (top layer)**: `/usr` (including `/usr/share/devcontainer/cache-layout.json`), `/etc`, pre-created `1000:1000` user/cache directories, `/workspaces` (`01777`), and initialized Nix SQLite database (`/nix/var/nix/db/db.sqlite` + `/nix/var/nix/gcroots/docker/`).
+1. **Open-source `/nix/store` domains (13 domains)**: 13 ordered domains covering core system libraries/locales/fonts, CLI utilities and `nix`, language toolchains (`C/C++`, `Go`, `Python`, `Node.js LTS`, `Nix/Formats`), `nixpkgs`, `nix-index-database`, 25 open-source VS Code extensions, open-source coding agents (`opencode`, `codex`), `Rust Nightly` + `rust-overlay`, and repository `devcontainer-runtime` helpers. Store paths `>= 32 MiB` receive dedicated solo layers while smaller paths hash deterministically into `pname` buckets, with zero physical store-path duplication across layers.
+2. **Restricted leaf `/nix/store` domains (2 domains)**: `ms-python.vscode-pylance` and `antigravity-cli` (`agy`) sit above all 13 open-source domains (15 `/nix/store` domains total) so upstream updates to open-source packages or repository runtime scripts reuse lower layers cleanly.
+3. **Top customization layer**: `/usr`, `/etc`, pre-created `1000:1000` user/cache directories, `/workspaces` (`01777`), and initialized Nix SQLite database (`/nix/var/nix/db/db.sqlite` + `/nix/var/nix/gcroots/docker/`), containing zero ordinary `/nix/store` package entries.
 
-Release publication (`scripts/publish.py`) copies the manifest with `skopeo copy --preserve-digests`, guaranteeing that `:sha-<commit>` and `:latest` share the exact byte-for-byte manifest digest produced during verification.
+Release publication (`scripts/publish.py`) verifies `org.opencontainers.image.revision == <commit-sha>` and `devcontainers.nix.dirty == "false"` before copying the manifest with `skopeo copy --preserve-digests`, guaranteeing that `:sha-<commit>` and `:latest` share the exact byte-for-byte manifest digest produced during verification.

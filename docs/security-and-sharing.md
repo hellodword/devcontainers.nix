@@ -49,16 +49,15 @@ Instead of bind-mounting the entire `/home/vscode/.cache` directory (which would
 
 ### Consuming the Contract
 
-The identical JSON document is exposed across four surfaces so host launchers work both offline and online without duplicating paths:
+The identical JSON document (`{ "mounts": [ ... ] }`) is exposed across three surfaces so host launchers and container tools work offline and online without duplicating paths:
 
 1. **OCI image label (offline-first, version-locked to the local image)**:
    ```bash
    docker image inspect --format '{{ index .Config.Labels "devcontainers.nix.cache-layout" }}' \
      ghcr.io/hellodword/devcontainers-dev:latest
    ```
-2. **In-image file**: `/usr/share/devcontainer/cache-layout.json` (read directly by `devcontainer-runtime prune-caches`).
-3. **Flake outputs**: `lib.cacheLayout` (`nix eval --json .#lib.cacheLayout`) and `packages.x86_64-linux.cache-layout`.
-4. **Git repository file**: `https://raw.githubusercontent.com/hellodword/devcontainers.nix/master/data/cache-layout.json`.
+2. **Bundled runtime configuration**: packaged inside the internal runtime library and read directly by `devcontainer-runtime prune-caches` (overridable via `--cache-layout`).
+3. **Git repository file**: `https://raw.githubusercontent.com/hellodword/devcontainers.nix/master/data/cache-layout.json`.
 
 All target directories and their `/home/vscode/...` intermediate parent directories are pre-created in the image as `1000:1000`, preventing Docker from initializing missing parent paths as `root:root` when mounting individual cache subdirectories.
 

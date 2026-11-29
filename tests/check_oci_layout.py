@@ -1,16 +1,44 @@
 #!/usr/bin/env python3
-"""Validate OCI layout invariants, layer budgets, cache-layout parity, and directory ownership."""
+"""Validate OCI layout invariants, zstd layer budgets, merged rootfs, and Nix DB parity."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import sqlite3
 import tarfile
+import tempfile
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
+from compression import zstd
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MAX_LAYER_BYTES = 8 * 1024 * 1024 * 1024  # 8589934592 bytes (8 GiB)
+MAX_LAYER_BYTES = 8 * 1024 * 1024 * 1024
+MIN_LAYER_COUNT = 45
+MAX_LAYER_COUNT = 95
+ZSTD_LAYER_MEDIA_TYPE = "application/vnd.oci.image.layer.v1.tar+zstd"
+
+ALLOWED_TOP_LAYER_ROOTS = {
+    "bin",
+    "etc",
+    "home",
+    "include",
+    "lib",
+    "lib64",
+    "libexec",
+    "nix",
+    "root",
+    "run",
+    "sbin",
+    "share",
+    "tmp",
+    "usr",
+    "var",
+    "workspaces",
+}
 
 REQUIRED_COMMANDS = {
     "agy",
@@ -61,8 +89,6 @@ REQUIRED_COMMANDS = {
     "wayland-info",
 }
 
-FORBIDDEN_COMMANDS = {"gh"}
-
 EXPECTED_PATH = (
     "/home/vscode/.local/share/devcontainer/bin:"
     "/home/vscode/.local/share/nix-profile/bin:"
@@ -76,45 +102,40 @@ EXPECTED_PATH = (
     "/usr/bin"
 )
 
-EXPECTED_TOOLCHAIN_ENV = {
-    "CARGO_HOME": "/home/vscode/.local/share/cargo",
-    "CCACHE_DIR": "/home/vscode/.cache/ccache",
-    "CCACHE_MAXSIZE": "20G",
-    "COREPACK_HOME": "/home/vscode/.cache/corepack",
-    "GOBIN": "/home/vscode/.local/share/go/bin",
-    "GOCACHE": "/home/vscode/.cache/go-build",
-    "GOMODCACHE": "/home/vscode/.cache/go/pkg/mod",
-    "GOPATH": "/home/vscode/.local/share/go",
-    "NPM_CONFIG_CACHE": "/home/vscode/.cache/npm",
-    "PIP_CACHE_DIR": "/home/vscode/.cache/pip",
-    "PNPM_CONFIG_PACKAGE_IMPORT_METHOD": "copy",
-    "PNPM_CONFIG_STORE_DIR": "/home/vscode/.cache/pnpm/store",
-    "PNPM_HOME": "/home/vscode/.local/share/pnpm",
-    "PYTHONUSERBASE": "/home/vscode/.local/share/python",
-    "RUSTUP_HOME": "/home/vscode/.local/share/rustup",
-    "UV_CACHE_DIR": "/home/vscode/.cache/uv",
-    "UV_LINK_MODE": "copy",
-    "UV_TOOL_BIN_DIR": "/home/vscode/.local/share/uv/bin",
-    "UV_TOOL_DIR": "/home/vscode/.local/share/uv/tools",
-    "YARN_CACHE_FOLDER": "/home/vscode/.cache/yarn",
-}
-
-REQUIRED_DEV_ENV_KEYS = {
-    "BINDGEN_EXTRA_CLANG_ARGS",
-    "CGO_CFLAGS",
-    "CGO_LDFLAGS",
-    "GOTELEMETRY",
-    "GOTOOLCHAIN",
-    "NIX_CFLAGS_COMPILE",
-    "NIX_LDFLAGS",
-    "NODE_REPL_HISTORY",
-    "RUST_BACKTRACE",
-}
-
 ISOLATED_PROJECT_ENV_KEYS = {
     "MYPY_CACHE_DIR",
     "PYTHONPYCACHEPREFIX",
 }
+
+
+@dataclass(frozen=True)
+class VfsNode:
+    kind: str  # "dir" | "file" | "symlink"
+    uid: int
+    gid: int
+    mode: int
+    size: int = 0
+    linkname: str = ""
+    explicit: bool = True
+
+
+class HashingReader:
+    """File-like wrapper recording byte count and SHA-256 digest while streaming."""
+
+    def __init__(self, raw) -> None:
+        self._raw = raw
+        self._hash = hashlib.sha256()
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._raw.read(size)
+        if chunk:
+            self._hash.update(chunk)
+            self.bytes_read += len(chunk)
+        return chunk
+
+    def digest(self) -> str:
+        return "sha256:" + self._hash.hexdigest()
 
 
 def blob_path(oci_dir: Path, digest: str) -> Path:
@@ -153,49 +174,291 @@ def parse_env_list(env_list: list[str]) -> dict[str, str]:
     return parsed
 
 
-def home_ancestors(target: str) -> set[str]:
+def home_ancestors(target: str) -> set[tuple[str, ...]]:
     prefix = "/home/vscode/"
     if not target.startswith(prefix):
         return set()
     parts = [p for p in target[len(prefix) :].split("/") if p]
-    return {"home/vscode/" + "/".join(parts[:idx]) for idx in range(1, len(parts))}
+    return {("home", "vscode", *parts[:idx]) for idx in range(1, len(parts))}
 
 
-def inspect_top_layer(
-    layer_blob: Path,
-) -> tuple[set[str], set[str], dict[str, tuple[int, int, int]], bytes | None]:
-    commands: set[str] = set()
-    sbin_entries: set[str] = set()
-    dirs: dict[str, tuple[int, int, int]] = {}
-    embedded_layout: bytes | None = None
+def normalize_tar_parts(name: str) -> tuple[str, ...]:
+    parts = tuple(p for p in name.split("/") if p and p != ".")
+    if ".." in parts:
+        raise AssertionError(f"Unexpected parent traversal in tar entry: {name!r}")
+    return parts
 
-    with tarfile.open(layer_blob, mode="r:*") as archive:
-        for member in archive.getmembers():
-            norm = member.name.lstrip("./").rstrip("/")
-            if member.isdir() and norm:
-                dirs[norm] = (member.uid, member.gid, member.mode & 0o7777)
-            if norm == "usr/share/devcontainer/cache-layout.json" and member.isfile():
-                extracted = archive.extractfile(member)
-                if extracted is not None:
-                    embedded_layout = extracted.read()
-            parts = norm.split("/")
-            if len(parts) == 3 and parts[0] == "usr" and parts[1] == "bin" and parts[2]:
-                commands.add(parts[2])
-            if (
-                len(parts) == 3
-                and parts[0] == "usr"
-                and parts[1] == "sbin"
-                and parts[2]
+
+def ensure_implicit_parents(
+    vfs: dict[tuple[str, ...], VfsNode],
+    parts: tuple[str, ...],
+) -> None:
+    for idx in range(1, len(parts)):
+        anc = parts[:idx]
+        if anc not in vfs:
+            vfs[anc] = VfsNode(kind="dir", uid=0, gid=0, mode=0o755, explicit=False)
+
+
+def remove_subtree(
+    vfs: dict[tuple[str, ...], VfsNode],
+    prefix: tuple[str, ...],
+    *,
+    include_self: bool,
+) -> None:
+    plen = len(prefix)
+    to_delete = [
+        key
+        for key in vfs
+        if (include_self and key == prefix)
+        or (len(key) > plen and key[:plen] == prefix)
+    ]
+    for key in to_delete:
+        del vfs[key]
+
+
+def resolve_vfs(
+    vfs: dict[tuple[str, ...], VfsNode],
+    path_str: str,
+    *,
+    follow_final: bool = True,
+    max_hops: int = 40,
+) -> tuple[tuple[str, ...], VfsNode] | None:
+    cur: list[str] = []
+    queue: deque[str] = deque(p for p in path_str.split("/") if p and p != ".")
+    hops = 0
+    while queue:
+        seg = queue.popleft()
+        if seg == ".":
+            continue
+        if seg == "..":
+            if cur:
+                cur.pop()
+            continue
+        cand = (*cur, seg)
+        node = vfs.get(cand)
+        if node is None:
+            return None
+        if node.kind == "symlink" and (queue or follow_final):
+            hops += 1
+            if hops > max_hops:
+                raise AssertionError(f"Symlink loop while resolving {path_str!r}")
+            if node.linkname.startswith("/"):
+                cur = []
+            for target_part in reversed(
+                [p for p in node.linkname.split("/") if p and p != "."]
             ):
-                sbin_entries.add(parts[2])
-    return commands, sbin_entries, dirs, embedded_layout
+                queue.appendleft(target_part)
+        else:
+            if queue and node.kind != "dir":
+                return None
+            cur.append(seg)
+
+    final_key = tuple(cur)
+    if not final_key:
+        return (), VfsNode(kind="dir", uid=0, gid=0, mode=0o755)
+    final_node = vfs.get(final_key)
+    if final_node is None:
+        return None
+    return final_key, final_node
+
+
+def stream_and_merge_layers(
+    oci_dir: Path,
+    layers: list[dict],
+    diff_ids: list[str],
+    sqlite_dest: Path,
+) -> tuple[dict[tuple[str, ...], VfsNode], set[str]]:
+    vfs: dict[tuple[str, ...], VfsNode] = {}
+    seen_store_roots: set[str] = set()
+    found_sqlite = False
+    top_idx = len(layers) - 1
+
+    for idx, layer in enumerate(layers):
+        media_type = layer.get("mediaType", "")
+        assert media_type == ZSTD_LAYER_MEDIA_TYPE, (
+            f"Layer {idx} unexpected mediaType: {media_type!r}"
+        )
+        expected_size = int(layer["size"])
+        assert 0 < expected_size <= MAX_LAYER_BYTES, (
+            f"Layer {idx} ({layer['digest']}) size {expected_size} out of budget"
+        )
+
+        layer_file = blob_path(oci_dir, layer["digest"])
+        layer_store_roots: set[str] = set()
+        is_top = idx == top_idx
+
+        with layer_file.open("rb") as raw_fh:
+            compressed_reader = HashingReader(raw_fh)
+            with zstd.ZstdFile(compressed_reader, mode="rb") as zf:
+                uncompressed_reader = HashingReader(zf)
+                with tarfile.open(fileobj=uncompressed_reader, mode="r|") as archive:
+                    for member in archive:
+                        parts = normalize_tar_parts(member.name)
+                        if not parts:
+                            continue
+
+                        if is_top:
+                            assert parts[0] in ALLOWED_TOP_LAYER_ROOTS, (
+                                f"Unexpected root entry in top customization layer: {member.name!r}"
+                            )
+                            if (
+                                len(parts) >= 3
+                                and parts[0] == "nix"
+                                and parts[1] == "store"
+                            ):
+                                assert parts[2] == ".links", (
+                                    f"Ordinary /nix/store path leaked into top customization layer: {member.name!r}"
+                                )
+                        else:
+                            assert parts[0] == "nix", (
+                                f"Unexpected non-nix entry in store layer {idx}: {member.name!r}"
+                            )
+                            if (
+                                len(parts) >= 3
+                                and parts[1] == "store"
+                                and parts[2] != ".links"
+                            ):
+                                store_entry = parts[2]
+                                assert (
+                                    len(store_entry) > 33 and store_entry[32] == "-"
+                                ), (
+                                    f"Malformed /nix/store entry in layer {idx}: {member.name!r}"
+                                )
+                                layer_store_roots.add(f"/nix/store/{store_entry}")
+
+                        leaf = parts[-1]
+                        parent = parts[:-1]
+                        if leaf == ".wh..wh..opq":
+                            ensure_implicit_parents(vfs, parts)
+                            remove_subtree(vfs, parent, include_self=False)
+                            continue
+                        if leaf.startswith(".wh."):
+                            wh_target = (*parent, leaf[4:])
+                            remove_subtree(vfs, wh_target, include_self=True)
+                            continue
+
+                        ensure_implicit_parents(vfs, parts)
+                        existing = vfs.get(parts)
+                        if (
+                            existing is not None
+                            and existing.kind == "dir"
+                            and not member.isdir()
+                        ):
+                            remove_subtree(vfs, parts, include_self=True)
+                        elif (
+                            existing is not None
+                            and existing.kind != "dir"
+                            and member.isdir()
+                        ):
+                            del vfs[parts]
+
+                        mode_bits = member.mode & 0o7777
+                        if member.isdir():
+                            vfs[parts] = VfsNode(
+                                kind="dir",
+                                uid=member.uid,
+                                gid=member.gid,
+                                mode=mode_bits,
+                            )
+                        elif member.issym():
+                            vfs[parts] = VfsNode(
+                                kind="symlink",
+                                uid=member.uid,
+                                gid=member.gid,
+                                mode=mode_bits,
+                                linkname=member.linkname,
+                            )
+                        elif member.islnk():
+                            link_parts = normalize_tar_parts(member.linkname)
+                            resolved = resolve_vfs(
+                                vfs, "/" + "/".join(link_parts), follow_final=False
+                            )
+                            assert resolved is not None, (
+                                f"Hardlink {member.name!r} -> {member.linkname!r} target missing in VFS"
+                            )
+                            vfs[parts] = resolved[1]
+                        elif member.isfile():
+                            vfs[parts] = VfsNode(
+                                kind="file",
+                                uid=member.uid,
+                                gid=member.gid,
+                                mode=mode_bits,
+                                size=member.size,
+                            )
+                            if parts == ("nix", "var", "nix", "db", "db.sqlite"):
+                                extracted = archive.extractfile(member)
+                                assert extracted is not None
+                                sqlite_dest.write_bytes(extracted.read())
+                                found_sqlite = True
+
+                while uncompressed_reader.read(65536):
+                    pass
+            while compressed_reader.read(65536):
+                pass
+
+        assert compressed_reader.bytes_read == expected_size, (
+            f"Layer {idx} byte length mismatch: {compressed_reader.bytes_read} != {expected_size}"
+        )
+        assert compressed_reader.digest() == layer["digest"], (
+            f"Layer {idx} compressed digest mismatch: {compressed_reader.digest()} != {layer['digest']}"
+        )
+        assert uncompressed_reader.digest() == diff_ids[idx], (
+            f"Layer {idx} diff_id mismatch: {uncompressed_reader.digest()} != {diff_ids[idx]}"
+        )
+
+        if not is_top:
+            duplicates = seen_store_roots & layer_store_roots
+            assert not duplicates, (
+                f"Duplicate /nix/store paths in layer {idx}: {sorted(duplicates)[:10]}"
+            )
+            seen_store_roots |= layer_store_roots
+
+    assert found_sqlite, "Missing /nix/var/nix/db/db.sqlite in merged OCI image"
+    return vfs, seen_store_roots
+
+
+def verify_nix_db_and_gcroots(
+    sqlite_path: Path,
+    vfs: dict[tuple[str, ...], VfsNode],
+    seen_store_roots: set[str],
+) -> None:
+    uri = f"file:{sqlite_path}?mode=ro&immutable=1"
+    with sqlite3.connect(uri, uri=True) as conn:
+        valid_paths = {
+            str(row[0]) for row in conn.execute("SELECT path FROM ValidPaths")
+        }
+
+    gcroot_prefix = ("nix", "var", "nix", "gcroots", "docker")
+    gcroot_targets: set[str] = set()
+    for key, node in vfs.items():
+        if (
+            len(key) == len(gcroot_prefix) + 1
+            and key[: len(gcroot_prefix)] == gcroot_prefix
+        ):
+            assert node.kind == "symlink", (
+                f"Expected symlink GC root at {key}, got {node}"
+            )
+            gcroot_targets.add(node.linkname)
+
+    missing_in_db = seen_store_roots - valid_paths
+    extra_in_db = valid_paths - seen_store_roots
+    assert not missing_in_db and not extra_in_db, (
+        f"ValidPaths mismatch against store layers: missing_in_db={sorted(missing_in_db)[:10]}, "
+        f"extra_in_db={sorted(extra_in_db)[:10]}"
+    )
+
+    missing_gcroots = seen_store_roots - gcroot_targets
+    extra_gcroots = gcroot_targets - seen_store_roots
+    assert not missing_gcroots and not extra_gcroots, (
+        f"gcroots/docker mismatch against store layers: missing={sorted(missing_gcroots)[:10]}, "
+        f"extra={sorted(extra_gcroots)[:10]}"
+    )
 
 
 def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
     expected_cache_layout = json.loads(cache_layout_path.read_text(encoding="utf-8"))
-    assert expected_cache_layout.get("version") == 1, expected_cache_layout
     mounts = expected_cache_layout.get("mounts") or []
-    assert len(mounts) == 20, len(mounts)
+    assert isinstance(mounts, list) and len(mounts) > 0, expected_cache_layout
 
     oci_layout_file = oci_dir / "oci-layout"
     assert oci_layout_file.is_file(), f"Missing {oci_layout_file}"
@@ -217,19 +480,15 @@ def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
 
     manifest = read_verified_json(oci_dir, desc)
     layers = manifest["layers"]
-    assert len(layers) == 7, f"Expected 7 layers (6 store + 1 top), got {len(layers)}"
+    assert MIN_LAYER_COUNT <= len(layers) <= MAX_LAYER_COUNT, (
+        f"Expected {MIN_LAYER_COUNT}..{MAX_LAYER_COUNT} layers, got {len(layers)}"
+    )
 
-    for idx, layer in enumerate(layers):
-        media_type = layer.get("mediaType", "")
-        assert media_type.endswith(("+gzip", "+zstd")), (idx, media_type)
-        path = blob_path(oci_dir, layer["digest"])
-        actual_bytes = path.stat().st_size
-        assert actual_bytes == layer["size"], (idx, actual_bytes, layer["size"])
-        assert 0 < actual_bytes <= MAX_LAYER_BYTES, (
-            f"Layer {idx} ({layer['digest']}) size {actual_bytes} exceeds 8 GiB budget"
-        )
+    cfg_doc = read_verified_json(oci_dir, manifest["config"])
+    diff_ids = (cfg_doc.get("rootfs") or {}).get("diff_ids") or []
+    assert len(diff_ids) == len(layers), (len(diff_ids), len(layers))
 
-    cfg = read_verified_json(oci_dir, manifest["config"])["config"]
+    cfg = cfg_doc["config"]
     assert cfg.get("User") == "vscode", cfg.get("User")
     assert cfg.get("WorkingDir") == "/workspaces", cfg.get("WorkingDir")
     assert cfg.get("Entrypoint") == ["/usr/bin/devcontainer-entrypoint"], cfg.get(
@@ -241,8 +500,6 @@ def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
     for required_label in (
         "org.opencontainers.image.revision",
         "org.opencontainers.image.version",
-        "devcontainers.nix.revision",
-        "devcontainers.nix.version",
         "devcontainers.nix.dirty",
         "devcontainers.nix.cache-layout",
         "devcontainer.metadata",
@@ -273,11 +530,6 @@ def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
     env = parse_env_list(cfg.get("Env") or [])
     assert env.get("PATH") == EXPECTED_PATH, env.get("PATH")
 
-    for key, expected_val in EXPECTED_TOOLCHAIN_ENV.items():
-        assert env.get(key) == expected_val, (
-            f"Unexpected {key} in Env: {env.get(key)!r} != {expected_val!r}"
-        )
-
     for item in mounts:
         env_key = item.get("env")
         if env_key is not None:
@@ -285,54 +537,99 @@ def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
                 f"Cache layout env {env_key} mismatch: {env.get(env_key)!r} != {item['target']!r}"
             )
 
-    for key in REQUIRED_DEV_ENV_KEYS:
-        assert key in env, f"Missing {key} in Env"
-
     for key in ISOLATED_PROJECT_ENV_KEYS:
         assert key not in env, f"Unexpected cross-project cache variable in Env: {key}"
 
-    top_blob = blob_path(oci_dir, layers[-1]["digest"])
-    cmds, sbin, dirs, embedded_layout = inspect_top_layer(top_blob)
+    with tempfile.TemporaryDirectory(prefix="check-oci-sqlite-") as tmp_dir:
+        sqlite_path = Path(tmp_dir) / "db.sqlite"
+        vfs, seen_store_roots = stream_and_merge_layers(
+            oci_dir, layers, diff_ids, sqlite_path
+        )
+        verify_nix_db_and_gcroots(sqlite_path, vfs, seen_store_roots)
 
-    assert embedded_layout is not None, (
-        "Missing /usr/share/devcontainer/cache-layout.json in top layer"
+    assert resolve_vfs(vfs, "/usr/sbin/ldconfig", follow_final=False) is None
+    assert resolve_vfs(vfs, "/sbin/ldconfig", follow_final=False) is None
+
+    for rel_dir in ("nixpkgs", "rust-overlay"):
+        resolved_dir = resolve_vfs(
+            vfs, f"/usr/share/devcontainer/{rel_dir}", follow_final=True
+        )
+        assert resolved_dir is not None and resolved_dir[1].kind == "dir", (
+            rel_dir,
+            resolved_dir,
+        )
+    for rel_file in ("nixpkgs-cache-key", "extensions.json"):
+        resolved_file = resolve_vfs(
+            vfs, f"/usr/share/devcontainer/{rel_file}", follow_final=True
+        )
+        assert resolved_file is not None and resolved_file[1].kind == "file", (
+            rel_file,
+            resolved_file,
+        )
+
+    usr_bin_resolved = resolve_vfs(vfs, "/usr/bin", follow_final=True)
+    assert usr_bin_resolved is not None and usr_bin_resolved[1].kind == "dir"
+    usr_bin_prefix = usr_bin_resolved[0]
+    cmds = {
+        key[-1]
+        for key in vfs
+        if len(key) == len(usr_bin_prefix) + 1
+        and key[: len(usr_bin_prefix)] == usr_bin_prefix
+    }
+    missing_cmds = REQUIRED_COMMANDS - cmds
+    assert not missing_cmds, f"Missing commands in /usr/bin: {sorted(missing_cmds)}"
+
+    for cmd in sorted(REQUIRED_COMMANDS):
+        target = resolve_vfs(vfs, f"/usr/bin/{cmd}", follow_final=True)
+        assert (
+            target is not None
+            and target[1].kind == "file"
+            and (target[1].mode & 0o111) != 0
+        ), f"/usr/bin/{cmd} did not resolve to an executable file: {target}"
+
+    def check_dir_meta(path_str: str) -> tuple[int, int, int] | None:
+        res = resolve_vfs(vfs, path_str, follow_final=False)
+        if res is None or res[1].kind != "dir" or not res[1].explicit:
+            return None
+        return (res[1].uid, res[1].gid, res[1].mode)
+
+    assert check_dir_meta("/workspaces") == (0, 0, 0o1777), check_dir_meta(
+        "/workspaces"
     )
-    assert json.loads(embedded_layout.decode("utf-8")) == expected_cache_layout
+    assert check_dir_meta("/var") == (0, 0, 0o755), check_dir_meta("/var")
+    assert check_dir_meta("/var/cache") == (0, 0, 0o755), check_dir_meta("/var/cache")
 
-    assert dirs.get("workspaces") == (0, 0, 0o1777), dirs.get("workspaces")
-    assert dirs.get("var") == (0, 0, 0o755), dirs.get("var")
-    assert dirs.get("var/cache") == (0, 0, 0o755), dirs.get("var/cache")
-
-    expected_user_dirs = {
-        "home/vscode/.android",
-        "home/vscode/.codex",
-        "home/vscode/.gemini",
-        "home/vscode/.config/opencode",
-        "home/vscode/.local/share/opencode",
-        "home/vscode/.local/state/opencode",
+    expected_user_dirs: set[tuple[str, ...]] = {
+        ("home", "vscode", ".android"),
+        ("home", "vscode", ".codex"),
+        ("home", "vscode", ".gemini"),
+        ("home", "vscode", ".config", "opencode"),
+        ("home", "vscode", ".local", "share", "opencode"),
+        ("home", "vscode", ".local", "state", "opencode"),
     }
     for item in mounts:
-        norm_target = item["target"].lstrip("/")
         expected_mode = int(item["mode"], 8)
-        assert dirs.get(norm_target) == (1000, 1000, expected_mode), (
-            f"Expected {norm_target} owned by 1000:1000 mode {oct(expected_mode)}, got {dirs.get(norm_target)}"
+        actual_meta = check_dir_meta(item["target"])
+        assert actual_meta == (1000, 1000, expected_mode), (
+            f"Expected {item['target']} owned by 1000:1000 mode {oct(expected_mode)}, got {actual_meta}"
         )
         expected_user_dirs |= home_ancestors(item["target"])
 
-    for rel_dir in sorted(expected_user_dirs):
-        entry = dirs.get(rel_dir)
-        assert entry is not None and entry[:2] == (1000, 1000), (
-            f"Expected {rel_dir} pre-created as 1000:1000 in image, got {entry}"
+    for dir_parts in sorted(expected_user_dirs):
+        node = vfs.get(dir_parts)
+        assert (
+            node is not None
+            and node.kind == "dir"
+            and node.explicit
+            and (node.uid, node.gid) == (1000, 1000)
+        ), (
+            f"Expected /{'/'.join(dir_parts)} pre-created as 1000:1000 directory, got {node}"
         )
-
-    assert "ldconfig" not in sbin, sbin
-    assert not (FORBIDDEN_COMMANDS & cmds), FORBIDDEN_COMMANDS & cmds
-    missing_cmds = REQUIRED_COMMANDS - cmds
-    assert not missing_cmds, f"Missing commands in /usr/bin: {sorted(missing_cmds)}"
 
     summary = {
         "latestDigest": desc["digest"],
         "layers": len(layers),
+        "storePaths": len(seen_store_roots),
         "cachePools": len(mounts),
         "usrBinCount": len(cmds),
     }

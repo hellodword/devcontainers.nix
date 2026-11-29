@@ -14,14 +14,13 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "runtime" / "devcontainer-runtime"))
-
-import cache_gc
-import state
+cache_gc: Any = None
+state: Any = None
 
 
 class _QuietHandler(http.server.BaseHTTPRequestHandler):
@@ -265,9 +264,9 @@ def test_concurrent_single_path_publish(
     _run_post_build_worker((hook_str, str(cache_dir), store_root, str(no_subst_drv)))
     assert not (cache_dir / f"{store_hash}.narinfo").exists()
 
-    # 8 concurrent processes publishing the same glibc-referencing store path into an empty cache.
+    # 8 concurrent workers publishing the same glibc-referencing store path into an empty cache.
     tasks = [(hook_str, str(cache_dir), store_root, "") for _ in range(8)]
-    with ProcessPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(_run_post_build_worker, tasks))
     assert results == [0] * 8
 
@@ -314,9 +313,27 @@ def test_concurrent_single_path_publish(
 
 
 def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
     layout_path = REPO_ROOT / "data" / "cache-layout.json"
     mounts = cache_gc.load_cache_layout(layout_path)
-    assert len(mounts) == 20
+    assert len(mounts) > 0
+    assert cache_gc.load_cache_layout() == mounts
+
+    raw_layout = json.loads(layout_path.read_text(encoding="utf-8"))
+    v1_file = work_dir / "layout-v1.json"
+    v1_file.write_text(json.dumps({"version": 1, **raw_layout}), encoding="utf-8")
+    assert cache_gc.load_cache_layout(v1_file) == mounts
+    for idx, bad_ver in enumerate((True, None, 2)):
+        bad_file = work_dir / f"layout-bad-{idx}.json"
+        bad_file.write_text(
+            json.dumps({"version": bad_ver, **raw_layout}), encoding="utf-8"
+        )
+        try:
+            cache_gc.load_cache_layout(bad_file)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for version={bad_ver!r}")
 
     sentinel_dir = work_dir / "host-sentinel"
     sentinel_dir.mkdir(parents=True, exist_ok=True)
@@ -532,6 +549,12 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--runtime-lib",
+        type=Path,
+        required=True,
+        help="Path to the built devcontainer-runtime-library directory",
+    )
+    parser.add_argument(
         "--post-build-hook",
         type=Path,
         required=True,
@@ -550,6 +573,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path inside /nix/store used to exercise single-path binary cache publication",
     )
     args = parser.parse_args(argv)
+    if not args.runtime_lib.is_dir():
+        parser.error(f"--runtime-lib is not a directory: {args.runtime_lib}")
     for flag, path in (
         ("--post-build-hook", args.post_build_hook),
         ("--nix-bin", args.nix_bin),
@@ -562,7 +587,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global cache_gc, state
     args = parse_args(argv)
+    sys.path.insert(0, str(args.runtime_lib.resolve()))
+    import devcontainer_cache_gc as _cache_gc
+    import devcontainer_state as _state
+
+    cache_gc = _cache_gc
+    state = _state
     with tempfile.TemporaryDirectory(prefix="devcontainers-runtime-cache-") as tmp:
         work_dir = Path(tmp)
         test_discovery_and_probes(work_dir / "discovery")

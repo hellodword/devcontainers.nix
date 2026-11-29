@@ -216,8 +216,6 @@
               root = ./.;
               fileset = lib.fileset.unions [
                 ./data/cache-layout.json
-                ./runtime/devcontainer-runtime/cache_gc.py
-                ./runtime/devcontainer-runtime/state.py
                 ./tests/check_runtime_cache.py
               ];
             };
@@ -237,6 +235,7 @@
               printf 'sandbox = false\nexperimental-features = nix-command flakes\n' > "$NIX_CONF_DIR/nix.conf"
               ${pkgs.nix}/bin/nix-store --load-db < ${tiniClosure}/registration
               ${pkgs.python3}/bin/python3 -sE ${runtimeCacheTestSrc}/tests/check_runtime_cache.py \
+                --runtime-lib ${images.runtime.runtimeLibrary} \
                 --post-build-hook ${images.runtime.devcontainer-nix-post-build}/bin/devcontainer-nix-post-build \
                 --nix-bin ${pkgs.nix}/bin/nix \
                 --sample-store-path ${pkgs.tini}
@@ -269,8 +268,7 @@
               export XDG_RUNTIME_DIR="$TMPDIR/run"
               mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
               ${pkgs.python3}/bin/python3 -sE ${publishTestSrc}/tests/check_publish.py \
-                --publish-bin ${publishAppPkg}/bin/publish-devcontainers \
-                --oci-dir ${images.oci}
+                --publish-bin ${publishAppPkg}/bin/publish-devcontainers
               touch "$out"
             '';
         vm-containers = import ./tests/vm/containers.nix {

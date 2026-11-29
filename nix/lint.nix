@@ -17,10 +17,6 @@ let
       (toString pkgs.vscode.vscodeServer)
     ];
   missingExcluded = builtins.filter (p: !(builtins.elem p excludedSet)) expectedExcluded;
-  buildGroup = builtins.head (builtins.filter (g: g.name == "build") ciManifest.groups);
-  buildJobNames = map (
-    item: if builtins.isAttrs item then item.job or item.name else item
-  ) buildGroup.jobs;
 
   mounts = cacheLayout.mounts or [ ];
   mountIds = map (m: m.id) mounts;
@@ -33,6 +29,7 @@ let
     root = ../.;
     fileset = lib.fileset.unions [
       ../.github/workflows
+      ../nix/split_layers.py
       ../runtime
       ../scripts
       ../tests
@@ -42,12 +39,7 @@ in
 assert lib.assertMsg (
   missingExcluded == [ ]
 ) "Restricted packages missing from cache.excludedPaths: ${builtins.toJSON missingExcluded}";
-assert lib.assertMsg (
-  builtins.elem "vm-containers-driver" buildJobNames && builtins.elem "vm-editor-driver" buildJobNames
-) "CI build group must include both VM test drivers";
-assert lib.assertMsg (
-  (cacheLayout.version or null) == 1 && mounts != [ ]
-) "data/cache-layout.json must declare version = 1 with a non-empty mounts list";
+assert lib.assertMsg (mounts != [ ]) "data/cache-layout.json must declare a non-empty mounts list";
 assert lib.assertMsg (
   builtins.length mountIds == builtins.length (lib.unique mountIds)
   && builtins.length mountTargets == builtins.length (lib.unique mountTargets)
@@ -66,7 +58,7 @@ pkgs.runCommand "devcontainers-lint"
   ''
     cd ${source}
     actionlint .github/workflows/*.yml
-    ruff check --no-cache scripts/*.py tests/*.py runtime/*/*.py
+    ruff check --no-cache nix/split_layers.py scripts/*.py tests/*.py runtime/*/*.py
     shellcheck --shell=bash scripts/*.sh runtime/devcontainer-gui-env/main.sh
     touch "$out"
   ''

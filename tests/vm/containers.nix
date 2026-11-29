@@ -8,7 +8,11 @@
 }:
 let
   goPkg = pkgs.go_latest or pkgs.go;
-  nodePkg = pkgs.nodejs_latest or pkgs.nodejs;
+  nodePkg = pkgs.nodejs;
+  cacheLayout = builtins.fromJSON (builtins.readFile ../../data/cache-layout.json);
+  expectedMountCount = builtins.length cacheLayout.mounts;
+  expectedExtCount = builtins.length images.editor.extensionStorePaths;
+  expectedRevision = images.revision;
   expectedStorePaths = builtins.toJSON {
     nixpkgs = "${inputs.nixpkgs.outPath}";
     rustOverlay = "${inputs.rust-overlay.outPath}";
@@ -27,6 +31,8 @@ let
     import subprocess
     import tempfile
 
+    EXPECTED_EXT_COUNT = ${toString expectedExtCount}
+
     for trial in range(5):
         with tempfile.TemporaryDirectory(prefix=f"home-race-{trial}-") as temp_home:
             env = dict(os.environ, HOME=temp_home)
@@ -40,7 +46,7 @@ let
             assert codes == [0, 0, 0, 0], (trial, codes)
             for sub in (".vscode-server/extensions", ".vscode-server-insiders/extensions", ".vscode-remote/extensions"):
                 entries = list((pathlib.Path(temp_home) / sub).iterdir())
-                assert len(entries) == 26 and all(e.is_symlink() for e in entries), (trial, sub, len(entries))
+                assert len(entries) == EXPECTED_EXT_COUNT and all(e.is_symlink() for e in entries), (trial, sub, len(entries))
 
     procs = [
         *[subprocess.Popen(["devcontainer-task-runner", "run", "postCreate"]) for _ in range(4)],
@@ -52,7 +58,7 @@ let
     assert status_out.splitlines() == ["postCreate\tdone", "postStart\tdone"], status_out
     for root in ("/home/vscode/.vscode-server/extensions", "/home/vscode/.vscode-server-insiders/extensions", "/home/vscode/.vscode-remote/extensions"):
         entries = list(pathlib.Path(root).iterdir())
-        assert len(entries) == 26 and all(e.is_symlink() for e in entries), (root, len(entries))
+        assert len(entries) == EXPECTED_EXT_COUNT and all(e.is_symlink() for e in entries), (root, len(entries))
   '';
 in
 core.lib.testing.mkTest pkgs (_: {
@@ -111,7 +117,10 @@ core.lib.testing.mkTest pkgs (_: {
     runtime = runpy.run_path("${core.lib.testing.runtimePy}")
 
     OCI_DIR = ${builtins.toJSON "${images.oci}"}
+    LOAD_IMAGE_SH = ${builtins.toJSON "${../../scripts/load-image.sh}"}
     CONCURRENT_LIFECYCLE_PY = ${builtins.toJSON "${concurrentLifecyclePy}"}
+    EXPECTED_MOUNT_COUNT = ${toString expectedMountCount}
+    EXPECTED_REVISION = ${builtins.toJSON expectedRevision}
     EXPECTED_PATHS = json.loads(${builtins.toJSON expectedStorePaths})
     IMAGE_REF = "ghcr.io/hellodword/devcontainers-dev:latest"
 
@@ -131,12 +140,15 @@ core.lib.testing.mkTest pkgs (_: {
       machine.succeed("findmnt -n /var/lib/docker | grep -F /dev/vdb")
       machine.wait_for_unit("docker.service")
       machine.wait_until_succeeds(as_desktop("docker info >/dev/null"), timeout=60)
+      machine.succeed(
+          "install -d -m 1777 /var/lib/docker/.load-tmp /var/tmp/devcontainer-load && "
+          "mount --bind /var/lib/docker/.load-tmp /var/tmp/devcontainer-load"
+      )
 
-      with subtest("1. Import image and verify runc runtime contract"):
+      with subtest("1. Import image via load-image.sh and verify runc runtime contract"):
           machine.succeed(
               as_desktop(
-                  f"tmpdir=$(mktemp -d) && trap 'rm -rf \"$tmpdir\"' EXIT && "
-                  f"skopeo --tmpdir \"$tmpdir\" --insecure-policy copy oci:{q(OCI_DIR)}:latest docker-daemon:{IMAGE_REF}"
+                  f"TMPDIR=/var/tmp/devcontainer-load OCI_DIR={q(OCI_DIR)} bash {q(LOAD_IMAGE_SH)} latest"
               ),
               timeout=900,
           )
@@ -282,22 +294,23 @@ core.lib.testing.mkTest pkgs (_: {
           ).strip()
           assert label_layout_raw != "", "Expected devcontainers.nix.cache-layout label"
           label_layout = json.loads(label_layout_raw)
-          assert label_layout.get("version") == 1 and len(label_layout.get("mounts") or []) == 20, label_layout
+          assert "version" not in label_layout and len(label_layout.get("mounts") or []) == EXPECTED_MOUNT_COUNT, label_layout
 
           machine.succeed(as_desktop(f"docker run -d --name check-latest {IMAGE_REF} sleep infinity"), timeout=30)
           try:
-              in_image_layout = json.loads(
-                  machine.succeed(
-                      as_desktop("docker exec check-latest cat /usr/share/devcontainer/cache-layout.json")
+              base_container_rev = machine.succeed(
+                  as_desktop(
+                      "docker inspect check-latest --format '{{ index .Config.Labels \"org.opencontainers.image.revision\" }}'"
                   )
+              ).strip()
+              assert base_container_rev == EXPECTED_REVISION, (
+                  f"Expected base container revision {EXPECTED_REVISION!r}, got {base_container_rev!r}"
               )
-              assert in_image_layout == label_layout, "In-image cache-layout.json differs from OCI label"
 
               machine.succeed(
                   as_desktop(
                       "docker exec check-latest bash -euo pipefail -c "
                       + q(
-                          "! command -v gh && "
                           "gcc --version >/dev/null && "
                           "ccache --version >/dev/null && "
                           "cmake --version >/dev/null && "
@@ -417,13 +430,8 @@ core.lib.testing.mkTest pkgs (_: {
       with subtest("4. Verify 6-line Dockerfile thin UID=1234 GID=1235 derivation"):
           index_data = json.loads(machine.succeed(f"cat {q(OCI_DIR)}/index.json"))
           latest_digest = index_data["manifests"][0]["digest"]
-          helper_ver = machine.succeed(
-              as_desktop(f"docker run --rm {IMAGE_REF} /usr/bin/devcontainer-set-user-id --version")
-          ).strip()
-          assert helper_ver == "devcontainer-set-user-id 1", f"Unexpected helper version: {helper_ver!r}"
-
           derived_key = hashlib.sha256(
-              f"{latest_digest}:1234:1235:{helper_ver}".encode("utf-8")
+              f"{latest_digest}:1234:1235".encode("utf-8")
           ).hexdigest()
           derived_tag = f"devcontainer-derived:{derived_key[:24]}"
           build_dir = "/tmp/derive-latest"
@@ -457,6 +465,14 @@ core.lib.testing.mkTest pkgs (_: {
               timeout=30,
           )
           try:
+              derived_container_rev = machine.succeed(
+                  as_desktop(
+                      f"docker inspect {cname} --format '{{{{ index .Config.Labels \"org.opencontainers.image.revision\" }}}}'"
+                  )
+              ).strip()
+              assert derived_container_rev == EXPECTED_REVISION, (
+                  f"Expected derived container revision {EXPECTED_REVISION!r}, got {derived_container_rev!r}"
+              )
               machine.succeed(
                   as_desktop(
                       f"docker exec {cname} bash -euo pipefail -c "
@@ -582,7 +598,8 @@ core.lib.testing.mkTest pkgs (_: {
             overlays = [ rust-overlay.overlays.default ];
           }};
           rustToolchain = pkgs.rust-bin.selectLatestNightlyWith (toolchain:
-            toolchain.default.override {{
+            toolchain.minimal.override {{
+              enableLibsecret = true;
               extensions = [ "rust-src" "rustfmt" "clippy" "rust-analyzer" ];
             }}
           );

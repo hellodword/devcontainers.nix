@@ -5,6 +5,7 @@
   images,
 }:
 let
+  expectedExtCount = builtins.length images.editor.extensionStorePaths;
   playwrightPython = pkgs.python3.withPackages (p: [ p.playwright ]);
 
   editorSessionPy = pkgs.writeText "editor-session.py" ''
@@ -274,11 +275,11 @@ let
     fi
     jq -e '."rust-analyzer.server.path" == "/usr/bin/rust-analyzer" and ."nix.serverPath" == "/usr/bin/nixd"' "$settings_file" >/dev/null
 
-    # All 26 offline extensions must be projected into VS Code server extension roots.
+    # All pre-installed offline extensions must be projected into VS Code server extension roots.
     ext_count="$(python3 -c '
     import json, pathlib, sys
     expected = json.loads(sys.argv[1])
-    assert len(expected) == 26, len(expected)
+    assert len(expected) == ${toString expectedExtCount}, len(expected)
     for root in (
         "/home/vscode/.vscode-server/extensions",
         "/home/vscode/.vscode-server-insiders/extensions",
@@ -293,7 +294,7 @@ let
             assert (dest / "package.json").is_file(), f"Missing package.json in {dest}"
     print(len(expected))
     ' ${pkgs.lib.escapeShellArg (builtins.toJSON images.editor.extensionStorePaths)})"
-    test "$ext_count" = "26"
+    test "$ext_count" = "${toString expectedExtCount}"
 
     # Representative built-in language tools.
     ra_ver="$(rust-analyzer --version)"
@@ -536,7 +537,7 @@ core.lib.testing.mkTest pkgs (
           diskSize = 16384;
           emptyDiskImages = [
             {
-              size = 32768;
+              size = 65536;
               driveConfig.driveExtraOpts.cache = "unsafe";
             }
           ];
@@ -580,6 +581,7 @@ core.lib.testing.mkTest pkgs (
       desktop = Desktop(machine, user="desktop", uid=1000)
 
       OCI_DIR = ${builtins.toJSON "${images.oci}"}
+      LOAD_IMAGE_SH = ${builtins.toJSON "${../../scripts/load-image.sh}"}
       FOOT_PKG = ${builtins.toJSON "${pkgs.foot}"}
       PLAYWRIGHT_PYTHON = ${builtins.toJSON "${playwrightPython}/bin/python3"}
       TESTING_DIR = ${builtins.toJSON "${core.lib.testing.testingDir}"}
@@ -613,6 +615,10 @@ core.lib.testing.mkTest pkgs (
           machine.succeed("findmnt -n /var/lib/docker | grep -F /dev/vdb")
           machine.wait_for_unit("docker.service")
           machine.wait_until_succeeds(as_desktop("docker info >/dev/null"), timeout=60)
+          machine.succeed(
+              "install -d -m 1777 /var/lib/docker/.load-tmp /var/tmp/devcontainer-load && "
+              "mount --bind /var/lib/docker/.load-tmp /var/tmp/devcontainer-load"
+          )
           gui["wait_for_session"](
               machine,
               "sway",
@@ -625,10 +631,9 @@ core.lib.testing.mkTest pkgs (
           with subtest("1. Load :latest directly from store OCI layout and sever all outbound network"):
               machine.succeed(
                   as_desktop(
-                      f"tmpdir=$(mktemp -d) && trap 'rm -rf \"$tmpdir\"' EXIT && "
-                      f"skopeo --tmpdir \"$tmpdir\" --insecure-policy copy oci:{q(OCI_DIR)}:latest docker-daemon:{LATEST_REF}"
+                      f"TMPDIR=/var/tmp/devcontainer-load OCI_DIR={q(OCI_DIR)} bash {q(LOAD_IMAGE_SH)} latest"
                   ),
-                  timeout=600,
+                  timeout=900,
               )
 
               machine.succeed(
@@ -727,7 +732,7 @@ core.lib.testing.mkTest pkgs (
               )
               assert cfg_json == {"image": LATEST_REF}, f"Unexpected devcontainer.json: {cfg_json!r}"
 
-          with subtest("3. Attach offline VS Code Stable in Sway, verify 26 extensions, RO mounts, and tools"):
+          with subtest("3. Attach offline VS Code Stable in Sway, verify projected extensions, RO mounts, and tools"):
               launch_cmd = (
                   f"PYTHONPATH={q(TESTING_DIR)} "
                   f"{q(PLAYWRIGHT_PYTHON)} {q(EDITOR_SESSION_PY)} "
@@ -762,7 +767,7 @@ core.lib.testing.mkTest pkgs (
               assert report["status"] == "ok", report
               assert report["user"] == "vscode" and report["uid"] == 1000, report
               assert report["cwd"] == "/workspaces/workspace", report
-              assert report["projectedExtensions"] == 26, report
+              assert report["projectedExtensions"] == ${toString expectedExtCount}, report
               assert report["guiStatus"].get("backend") == "wayland", report
               assert report["guiStatus"].get("wayland_socket_valid") == "1", report
               cid = report["containerId"]
