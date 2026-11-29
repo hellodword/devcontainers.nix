@@ -43,7 +43,6 @@
         allowUnfree = true;
         android_sdk.accept_license = true;
         oraclejdk.accept_license = true;
-        allowUnsupportedSystem = true;
       };
       pkgs = import nixpkgs {
         inherit system;

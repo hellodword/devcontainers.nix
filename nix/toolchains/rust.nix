@@ -3,7 +3,8 @@
 let
   rustToolchain = pkgs.rust-bin.selectLatestNightlyWith (
     toolchain:
-    toolchain.default.override {
+    toolchain.minimal.override {
+      enableLibsecret = true;
       extensions = [
         "rust-src"
         "rustfmt"

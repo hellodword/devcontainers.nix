@@ -1,7 +1,7 @@
 # Node.js runtime, package managers, TypeScript/Vue/Tailwind/CSS language tooling, and NODE environment.
 { pkgs }:
 let
-  nodePkg = pkgs.nodejs_latest or pkgs.nodejs;
+  nodePkg = pkgs.nodejs;
   corepackCli = pkgs.runCommand "corepack-cli" { } ''
     mkdir -p "$out/bin"
     ln -s ${pkgs.corepack}/bin/corepack "$out/bin/corepack"

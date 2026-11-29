@@ -94,7 +94,6 @@ let
     pkgs.glibc
     pkgs.stdenv.cc.cc.lib
     pkgs.nix-ld
-    pkgs.dockerTools.caCertificates
     pkgs.cacert
     pkgs.tzdata
     pkgs.iana-etc
