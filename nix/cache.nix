@@ -44,8 +44,6 @@ let
 in
 {
   inherit
-    identity
-    upstreamCoreCache
     config
     mkPolicy
     ;

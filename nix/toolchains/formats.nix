@@ -26,5 +26,4 @@ in
   pathSegments = [ ];
   cacheEnv = { };
   devEnv = { };
-  env = { };
 }

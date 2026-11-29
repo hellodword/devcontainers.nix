@@ -27,7 +27,6 @@ let
     rustupCli
   ];
   cacheEnv = {
-    CARGO_HOME = "/home/vscode/.local/share/cargo";
     RUSTUP_HOME = "/home/vscode/.local/share/rustup";
   };
   devEnv = {
@@ -50,5 +49,4 @@ in
     rustupCli
   ];
   pathSegments = [ "/home/vscode/.local/share/cargo/bin" ];
-  env = cacheEnv // devEnv;
 }

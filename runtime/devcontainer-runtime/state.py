@@ -20,23 +20,18 @@ STAGING_MAX_AGE_SECONDS = 7200
 NIX32_ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz"
 NIX_CACHE_INFO_TEXT = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 10\n"
 SHARED_CACHE_SUBDIRS = ("nar", "realisations", "build-trace-v2", "log")
-LOCAL_CACHE_REPOSITORIES = (
-    "ghcr.io/hellodword/nixos-config-cache",
-    "ghcr.io/hellodword/devcontainers-nix-cache",
-)
-
-
-def local_cache_repositories() -> tuple[str, ...]:
-    repos_file = Path(__file__).resolve().parent / "cache-repositories.json"
-    if repos_file.is_file():
-        items = json.loads(repos_file.read_text(encoding="utf-8"))
-        if isinstance(items, list) and all(isinstance(x, str) and x for x in items):
-            return tuple(items)
-    return LOCAL_CACHE_REPOSITORIES
 
 
 class StateError(Exception):
     pass
+
+
+def local_cache_repositories() -> tuple[str, ...]:
+    repos_file = Path(__file__).resolve().parent / "cache-repositories.json"
+    items = json.loads(repos_file.read_text(encoding="utf-8"))
+    if not isinstance(items, list) or not all(isinstance(x, str) and x for x in items):
+        raise StateError(f"invalid cache repository list in {repos_file}")
+    return tuple(items)
 
 
 def valid_machine_id(value: str) -> bool:

@@ -294,6 +294,40 @@ def publish(args: argparse.Namespace) -> dict:
         )
 
 
+def verify_release_image_labels(
+    oci_dir: Path, manifest_digest: str, commit_sha: str
+) -> None:
+    manifest_blob = oci_dir / "blobs" / "sha256" / manifest_digest.split(":", 1)[1]
+    manifest = json.loads(manifest_blob.read_text(encoding="utf-8"))
+    cfg_desc = manifest.get("config") or {}
+    cfg_digest = str(cfg_desc.get("digest") or "")
+    if not cfg_digest.startswith("sha256:"):
+        raise PublishError(
+            f"Unsupported config digest in {manifest_blob}: {cfg_digest!r}"
+        )
+    cfg_blob = oci_dir / "blobs" / "sha256" / cfg_digest.split(":", 1)[1]
+    if not cfg_blob.is_file():
+        raise PublishError(f"Missing config blob {cfg_blob}")
+    cfg_raw = cfg_blob.read_bytes()
+    actual_cfg_digest = "sha256:" + hashlib.sha256(cfg_raw).hexdigest()
+    if actual_cfg_digest != cfg_digest:
+        raise PublishError(
+            f"Local OCI config digest mismatch: {actual_cfg_digest} != {cfg_digest}"
+        )
+    cfg = json.loads(cfg_raw.decode("utf-8"))
+    labels = (cfg.get("config") or {}).get("Labels") or {}
+    dirty_label = labels.get("devcontainers.nix.dirty")
+    if dirty_label != "false":
+        raise PublishError(
+            f"Refusing to publish dirty OCI build (devcontainers.nix.dirty={dirty_label!r})"
+        )
+    image_rev = labels.get("org.opencontainers.image.revision")
+    if image_rev != commit_sha:
+        raise PublishError(
+            f"OCI label org.opencontainers.image.revision ({image_rev!r}) does not match --commit-sha ({commit_sha!r})"
+        )
+
+
 def _publish_with_auth(
     args: argparse.Namespace,
     oci_dir: Path,
@@ -305,6 +339,7 @@ def _publish_with_auth(
 
     local_digests = parse_local_oci_digests(oci_dir)
     expected = local_digests["latest"]
+    verify_release_image_labels(oci_dir, expected, commit_sha)
     core_sha = read_locked_core_sha(args.flake_lock)
     action_sha = args.action_sha
 

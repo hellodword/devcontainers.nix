@@ -62,9 +62,6 @@
       };
       inherit (pkgs) lib;
       cacheLayout = builtins.fromJSON (builtins.readFile ./data/cache-layout.json);
-      cacheLayoutFile = pkgs.runCommandLocal "devcontainer-cache-layout.json" { } ''
-        install -m 0644 ${./data/cache-layout.json} "$out"
-      '';
       cache = import ./nix/cache.nix { inherit core lib; };
       images = import ./nix/images.nix {
         inherit
@@ -109,10 +106,8 @@
       loadAppPkg = mkClosedShellApp {
         name = "load-devcontainer-image";
         runtimeInputs = [
-          pkgs.bash
           pkgs.coreutils
           pkgs.docker-client
-          pkgs.jq
           pkgs.skopeo-nix2container
         ];
         text = ''
@@ -160,19 +155,11 @@
       verifyAppPkg = mkClosedShellApp {
         name = "verify-devcontainers";
         runtimeInputs = [
-          pkgs.skopeo-nix2container
           core.packages.${system}.ci-tools
-          core.packages.${system}.oranc
-          pkgs.bash
           pkgs.coreutils
-          pkgs.findutils
-          pkgs.gnugrep
-          pkgs.gnused
           pkgs.git
-          pkgs.jq
           pkgs.nix
           pkgs.python3
-          pkgs.zstd
         ];
         text = ''
           exec ${pkgs.python3}/bin/python3 -I ${./tests/verify.py} "$@"
@@ -184,7 +171,6 @@
 
       packages.${system} = {
         inherit (images) image oci;
-        cache-layout = cacheLayoutFile;
         default = images.oci;
       };
 
@@ -329,17 +315,13 @@
         ];
       };
 
-      lib = {
-        inherit cacheLayout;
-        ${system} = {
-          inherit
-            cache
-            cacheLayout
-            images
-            pkgs
-            publishAppPkg
-            ;
-        };
+      lib.${system} = {
+        inherit
+          cache
+          images
+          pkgs
+          publishAppPkg
+          ;
       };
     };
 }

@@ -229,11 +229,9 @@ in
   ossPackages = map (ext: ext.pkg) ossExtensions;
   restrictedPackages = map (ext: ext.pkg) restrictedExtensions;
   allPackages = map (ext: ext.pkg) allExtensions;
-  extensionIds = map (ext: ext.id) allExtensions;
   inherit
     projectionTargets
     extensionStorePaths
-    machineSettings
     machineSettingsJson
     serverRoots
     devcontainerMetadata

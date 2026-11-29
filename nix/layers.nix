@@ -92,7 +92,7 @@ let
 
   layer6ExtensionsRestricted = mkStoreLayer {
     name = "vscode-extensions-restricted";
-    deps = editor.restrictedPackages ++ runtime.editorHelpers;
+    deps = editor.restrictedPackages ++ runtime.helpers;
     priorLayers = baseLayers ++ [ layer5ExtensionsOss ];
   };
 

@@ -15,9 +15,7 @@ let
     pkgs.python3Packages.bandit
   ];
   cacheEnv = {
-    PIP_CACHE_DIR = "/home/vscode/.cache/pip";
     PYTHONUSERBASE = "/home/vscode/.local/share/python";
-    UV_CACHE_DIR = "/home/vscode/.cache/uv";
     UV_TOOL_DIR = "/home/vscode/.local/share/uv/tools";
     UV_TOOL_BIN_DIR = "/home/vscode/.local/share/uv/bin";
     UV_LINK_MODE = "copy";
@@ -31,5 +29,4 @@ in
     "/home/vscode/.local/share/uv/bin"
     "/home/vscode/.local/share/python/bin"
   ];
-  env = cacheEnv // devEnv;
 }

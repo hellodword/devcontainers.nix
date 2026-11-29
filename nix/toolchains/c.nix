@@ -26,7 +26,6 @@ let
     pkgs.zlib.dev
   ];
   cacheEnv = {
-    CCACHE_DIR = "/home/vscode/.cache/ccache";
     CCACHE_MAXSIZE = "20G";
   };
   devEnv = {
@@ -41,5 +40,4 @@ in
   inherit usrPackages cacheEnv devEnv;
   storeDeps = usrPackages ++ storeOnly;
   pathSegments = [ ];
-  env = cacheEnv // devEnv;
 }

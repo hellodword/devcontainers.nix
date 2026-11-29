@@ -14,8 +14,7 @@ sys.path.insert(0, "@runtimeLibrary@")
 import devcontainer_state as state
 
 DEFAULT_HOME = Path("/home/vscode")
-PROJECTION_TARGETS: list[str] = json.loads(r"""@projectionTargetsJson@""")
-EXTENSION_STORE_PATHS: list[str] = json.loads(r"""@extensionStorePathsJson@""")
+EXTENSIONS_MANIFEST = Path("/usr/share/devcontainer/extensions.json")
 GUI_ENV_BIN = "@guiEnv@"
 POST_BUILD_HOOK = "@nixPostBuildHook@"
 
@@ -28,10 +27,26 @@ def home_dir() -> Path:
     return Path(os.environ.get("HOME") or str(DEFAULT_HOME))
 
 
-def projection_targets() -> list[Path]:
+def load_extensions_manifest() -> tuple[list[str], list[str]]:
+    data = json.loads(EXTENSIONS_MANIFEST.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError(f"invalid extensions manifest in {EXTENSIONS_MANIFEST}")
+    targets = data.get("projectionTargets")
+    paths = data.get("extensionStorePaths")
+    if (
+        not isinstance(targets, list)
+        or not all(isinstance(t, str) and t for t in targets)
+        or not isinstance(paths, list)
+        or not all(isinstance(p, str) and p for p in paths)
+    ):
+        raise ValueError(f"invalid fields in {EXTENSIONS_MANIFEST}")
+    return targets, paths
+
+
+def projection_targets(raw_targets: list[str]) -> list[Path]:
     home = home_dir()
     targets: list[Path] = []
-    for raw in PROJECTION_TARGETS:
+    for raw in raw_targets:
         path = Path(raw)
         if home != DEFAULT_HOME and path.is_relative_to(DEFAULT_HOME):
             targets.append(home / path.relative_to(DEFAULT_HOME))
@@ -86,9 +101,9 @@ def read_status(phase: str) -> str:
         return "pending"
 
 
-def projections_intact() -> bool:
-    for target in projection_targets():
-        for src_str in EXTENSION_STORE_PATHS:
+def projections_intact(targets: list[Path], store_paths: list[str]) -> bool:
+    for target in targets:
+        for src_str in store_paths:
             dest = target / Path(src_str).name
             try:
                 if dest.is_symlink():
@@ -128,21 +143,23 @@ def replace_with_symlink(src: Path, dest: Path) -> None:
             pass
 
 
-def project_extensions() -> None:
-    sources = [Path(p) for p in EXTENSION_STORE_PATHS]
+def project_extensions(targets: list[Path], store_paths: list[str]) -> None:
+    sources = [Path(p) for p in store_paths]
     for src in sources:
         if not src.exists():
             raise RuntimeError(f"missing extension store path: {src}")
-    for target in projection_targets():
+    for target in targets:
         target.mkdir(parents=True, exist_ok=True)
         for src in sources:
             replace_with_symlink(src, target / src.name)
 
 
 def run_post_create() -> int:
-    if read_status("postCreate") == "done" and projections_intact():
+    raw_targets, store_paths = load_extensions_manifest()
+    targets = projection_targets(raw_targets)
+    if read_status("postCreate") == "done" and projections_intact(targets, store_paths):
         return 0
-    project_extensions()
+    project_extensions(targets, store_paths)
     write_status("postCreate", "done")
     return 0
 
@@ -172,6 +189,8 @@ def main(argv: list[str]) -> int:
             except (
                 state.StateError,
                 RuntimeError,
+                TypeError,
+                ValueError,
                 OSError,
                 subprocess.CalledProcessError,
             ) as exc:

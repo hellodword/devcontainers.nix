@@ -9,9 +9,11 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path.insert(0, "@runtimeLibrary@")
+import devcontainer_state as state
+
 USER_NAME = "vscode"
 GROUP_NAME = "vscode"
-HELPER_VERSION = "1"
 MAX_ID = 2_147_483_647
 
 
@@ -49,11 +51,6 @@ def parser() -> argparse.ArgumentParser:
         description="Set the fixed vscode account to a numeric UID/GID.",
     )
     arg_parser.add_argument(
-        "--version",
-        action="version",
-        version=f"devcontainer-set-user-id {HELPER_VERSION}",
-    )
-    arg_parser.add_argument(
         "--uid", required=True, help="numeric UID for the vscode user"
     )
     arg_parser.add_argument(
@@ -64,10 +61,7 @@ def parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: list[str]) -> tuple[int, int]:
     args = parser().parse_args(argv)
-    try:
-        return parse_numeric_id("--uid", args.uid), parse_numeric_id("--gid", args.gid)
-    except UsageError as exc:
-        raise UsageError(str(exc)) from exc
+    return parse_numeric_id("--uid", args.uid), parse_numeric_id("--gid", args.gid)
 
 
 def read_lines(path: Path) -> list[str]:
@@ -181,13 +175,6 @@ def plan_identity(
     return Identity(old_uid=old_uid, old_gid=old_gid, uid=uid, gid=gid), changes
 
 
-def rewrite_identity(root: Path, uid: int, gid: int) -> Identity:
-    identity, changes = plan_identity(root, uid, gid)
-    for path, lines in changes:
-        write_lines(path, lines)
-    return identity
-
-
 def chown_path(path: Path, uid: int, gid: int) -> None:
     if not path.exists() and not path.is_symlink():
         return
@@ -215,22 +202,6 @@ def chown_matching_path(path: Path, identity: Identity) -> None:
         raise ApplyError(f"failed to chown {path}: {exc}") from exc
 
 
-def mount_points() -> set[Path]:
-    # mountinfo escapes whitespace and backslashes; st_dev alone misses bind mounts.
-    def unescape(value: str) -> str:
-        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
-
-    return {
-        Path(unescape(line.split()[4]))
-        for line in Path("/proc/self/mountinfo").read_text().splitlines()
-        if line.split()[4] != "/"
-    }
-
-
-def on_mount(path: Path, mounts: set[Path]) -> bool:
-    return any(path == mount or mount in path.parents for mount in mounts)
-
-
 def require_plain_directory(path: Path) -> None:
     for parent in [*reversed(path.parents), path]:
         if parent.is_symlink():
@@ -238,7 +209,7 @@ def require_plain_directory(path: Path) -> None:
 
 
 def chown_matching_tree(path: Path, identity: Identity, mounts: set[Path]) -> None:
-    if on_mount(path, mounts):
+    if state.on_mount(path, mounts):
         return
     if not path.exists() and not path.is_symlink():
         return
@@ -248,15 +219,17 @@ def chown_matching_tree(path: Path, identity: Identity, mounts: set[Path]) -> No
     for current, dirs, files in os.walk(path, followlinks=False):
         current_path = Path(current)
         chown_matching_path(current_path, identity)
-        dirs[:] = [name for name in dirs if not on_mount(current_path / name, mounts)]
+        dirs[:] = [
+            name for name in dirs if not state.on_mount(current_path / name, mounts)
+        ]
         for name in dirs + files:
             child = current_path / name
-            if not on_mount(child, mounts):
+            if not state.on_mount(child, mounts):
                 chown_matching_path(child, identity)
 
 
 def chown_tree(path: Path, uid: int, gid: int, mounts: set[Path]) -> None:
-    if on_mount(path, mounts):
+    if state.on_mount(path, mounts):
         return
     if not path.exists() and not path.is_symlink():
         return
@@ -266,15 +239,17 @@ def chown_tree(path: Path, uid: int, gid: int, mounts: set[Path]) -> None:
     for current, dirs, files in os.walk(path, followlinks=False):
         current_path = Path(current)
         chown_path(current_path, uid, gid)
-        dirs[:] = [name for name in dirs if not on_mount(current_path / name, mounts)]
+        dirs[:] = [
+            name for name in dirs if not state.on_mount(current_path / name, mounts)
+        ]
         for name in dirs + files:
             child = current_path / name
-            if not on_mount(child, mounts):
+            if not state.on_mount(child, mounts):
                 chown_path(child, uid, gid)
 
 
 def remove_stale_runtime_dir(path: Path, identity: Identity, mounts: set[Path]) -> None:
-    if on_mount(path, mounts):
+    if state.on_mount(path, mounts):
         return
     if not path.exists() and not path.is_symlink():
         return
@@ -302,7 +277,7 @@ def ensure_runtime_dir(root: Path, identity: Identity, mounts: set[Path]) -> Non
     runtime_dir = runtime_parent / str(identity.uid)
     stale_dir = runtime_parent / str(identity.old_uid)
     require_plain_directory(runtime_dir)
-    if on_mount(runtime_dir, mounts):
+    if state.on_mount(runtime_dir, mounts):
         # A caller-provided runtime directory must already have the right permissions.
         st = runtime_dir.stat()
         if st.st_uid != identity.uid or stat.S_IMODE(st.st_mode) != 0o700:
@@ -345,7 +320,7 @@ def apply_ownership(root: Path, identity: Identity, mounts: set[Path]) -> None:
 
 
 def set_user_id(root: Path, uid: int, gid: int) -> None:
-    mounts = mount_points()
+    mounts = state.mount_points()
     # Validate before changing account files. Shared stores and whole-home mounts
     # are outside this per-container identity model; nested caches remain untouched.
     for path in [
@@ -356,7 +331,7 @@ def set_user_id(root: Path, uid: int, gid: int) -> None:
         root / "nix",
     ]:
         require_plain_directory(path)
-        if on_mount(path, mounts):
+        if state.on_mount(path, mounts):
             raise ApplyError(f"cannot change identity with mounted system path {path}")
     if any(root / "nix" in mount.parents for mount in mounts):
         raise ApplyError("cannot change identity with mounts inside /nix")

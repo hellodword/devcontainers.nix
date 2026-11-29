@@ -14,10 +14,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-try:
-    import devcontainer_state as state
-except ImportError:
-    import state  # type: ignore[no-redef]
+import devcontainer_state as state
 
 DEFAULT_GRACE_SECONDS = 600.0
 MOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -50,20 +47,15 @@ class NarInfoEntry:
 
 
 def default_cache_layout_path() -> Path:
-    here = Path(__file__).resolve().parent
-    colocated = here / "cache-layout.json"
-    if colocated.is_file():
-        return colocated
-    repo_candidate = here.parent.parent / "data" / "cache-layout.json"
-    if repo_candidate.is_file():
-        return repo_candidate
-    return Path("/usr/share/devcontainer/cache-layout.json")
+    return Path(__file__).resolve().parent / "cache-layout.json"
 
 
 def load_cache_layout(layout_path: Path | None = None) -> list[dict]:
     path = layout_path or default_cache_layout_path()
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("version") != 1:
+    if not isinstance(data, dict):
+        raise TypeError(f"Invalid cache layout object in {path}")
+    if "version" in data and (type(data["version"]) is not int or data["version"] != 1):
         raise ValueError(f"Unsupported cache layout version in {path}")
     mounts = data.get("mounts")
     if not isinstance(mounts, list) or not mounts:
@@ -999,8 +991,7 @@ def run_prune(
     }
 
 
-def run_cli(argv: list[str], environ: dict[str, str]) -> int:
-    _ = environ
+def run_cli(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
     for val in (
         args.max_age_days,

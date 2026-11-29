@@ -6,24 +6,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-
-def _build_const(value: str, fallback: str) -> str:
-    return fallback if value.startswith("@") and value.endswith("@") else value
-
-
-NIXPKGS_REF = _build_const("@nixpkgsRef@", "nixpkgs")
-NIXPKGS_CACHE_KEY = _build_const("@nixpkgsCacheKey@", NIXPKGS_REF)
-NIX_BIN = _build_const("@nix@", "nix")
-CONFIGURED_SYSTEM = _build_const("@system@", "")
-CONFIGURED_RUNTIME_LIB_PROFILE = _build_const("@runtimeLibProfile@", "")
-CONFIGURED_BUILD_LIB_PROFILE = _build_const("@buildLibProfile@", "")
+NIX_BIN = "@nix@"
+SYSTEM = "@system@"
+RUNTIME_LIB_PROFILE = Path("@runtimeLibProfile@")
+BUILD_LIB_PROFILE = Path("@buildLibProfile@")
+NIXPKGS_SYMLINK = Path("/usr/share/devcontainer/nixpkgs")
+NIXPKGS_CACHE_KEY_FILE = Path("/usr/share/devcontainer/nixpkgs-cache-key")
 NIX_EXPERIMENTAL_FLAGS = [
     "--extra-experimental-features",
     "nix-command",
     "--extra-experimental-features",
     "flakes",
 ]
-CURRENT_SYSTEM = None
 
 
 USAGE = """devpkg add <package>...
@@ -118,16 +112,19 @@ def nix_capture(args: list[str], *, stderr=None) -> str:
     return result.stdout or ""
 
 
-def current_system() -> str:
-    global CURRENT_SYSTEM
-    if CURRENT_SYSTEM is None:
-        if CONFIGURED_SYSTEM:
-            CURRENT_SYSTEM = CONFIGURED_SYSTEM
-        else:
-            CURRENT_SYSTEM = nix_capture(
-                ["eval", "--impure", "--expr", "builtins.currentSystem", "--raw"]
-            ).strip()
-    return CURRENT_SYSTEM
+def nixpkgs_ref() -> str:
+    resolved = os.path.realpath(NIXPKGS_SYMLINK)
+    if not os.path.isdir(resolved):
+        die(f"bundled nixpkgs tree not found at {NIXPKGS_SYMLINK}")
+    return f"path:{resolved}"
+
+
+def nixpkgs_cache_key() -> str:
+    try:
+        key = NIXPKGS_CACHE_KEY_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        key = ""
+    return key or nixpkgs_ref()
 
 
 def default_xdg_cache_home() -> Path:
@@ -140,30 +137,16 @@ def default_xdg_cache_home() -> Path:
     return Path(home) / ".cache"
 
 
-def default_xdg_data_home() -> Path:
-    xdg_data_home = os.environ.get("XDG_DATA_HOME")
-    if xdg_data_home:
-        return Path(xdg_data_home)
-    home = os.environ.get("HOME")
-    if not home:
-        die("HOME or XDG_DATA_HOME is required")
-    return Path(home) / ".local" / "share"
-
-
 def devpkg_cache_home() -> Path:
     return default_xdg_cache_home() / "devpkg"
 
 
 def runtime_library_profile() -> Path:
-    if CONFIGURED_RUNTIME_LIB_PROFILE:
-        return Path(CONFIGURED_RUNTIME_LIB_PROFILE)
-    return default_xdg_data_home() / "devpkg" / "runtime-libraries" / "profile"
+    return RUNTIME_LIB_PROFILE
 
 
 def build_library_profile() -> Path:
-    if CONFIGURED_BUILD_LIB_PROFILE:
-        return Path(CONFIGURED_BUILD_LIB_PROFILE)
-    return default_xdg_data_home() / "devpkg" / "build-libraries" / "profile"
+    return BUILD_LIB_PROFILE
 
 
 def normalize_attr(spec: str) -> str:
@@ -173,18 +156,17 @@ def normalize_attr(spec: str) -> str:
     if "#" in spec:
         spec = spec.rsplit("#", 1)[1]
     spec = spec.removeprefix("pkgs.")
-    system = current_system()
-    for prefix in (f"legacyPackages.{system}.", f"packages.{system}."):
+    for prefix in (f"legacyPackages.{SYSTEM}.", f"packages.{SYSTEM}."):
         spec = spec.removeprefix(prefix)
     return spec
 
 
 def installable_for(package: str) -> str:
-    return f"{NIXPKGS_REF}#{normalize_attr(package)}"
+    return f"{nixpkgs_ref()}#{normalize_attr(package)}"
 
 
 def installable_for_outputs(attr: str, outputs: str) -> str:
-    return f"{NIXPKGS_REF}#{attr}^{outputs}"
+    return f"{nixpkgs_ref()}#{attr}^{outputs}"
 
 
 def profile_json_text() -> str:
@@ -220,10 +202,10 @@ def parse_json_text(text: str, source: str):
 
 
 def package_outputs(attr: str) -> list[str]:
-    system = current_system()
+    ref = nixpkgs_ref()
     installables = [
-        f"{NIXPKGS_REF}#legacyPackages.{system}.{attr}.outputs",
-        f"{NIXPKGS_REF}#packages.{system}.{attr}.outputs",
+        f"{ref}#legacyPackages.{SYSTEM}.{attr}.outputs",
+        f"{ref}#packages.{SYSTEM}.{attr}.outputs",
     ]
     for installable in installables:
         result = nix_run(
@@ -433,14 +415,14 @@ def complete_outputs(prefix: str) -> None:
             print(output)
 
 
-def package_cache_path(parent: str) -> Path:
-    cache_id = f"{NIXPKGS_CACHE_KEY}\0{current_system()}\0{parent}"
+def package_cache_path(parent: str, cache_key: str) -> Path:
+    cache_id = f"{cache_key}\0{SYSTEM}\0{parent}"
     digest = hashlib.sha256(cache_id.encode("utf-8")).hexdigest()
     return devpkg_cache_home() / "packages" / f"{digest}.json"
 
 
-def read_package_cache(parent: str) -> list[str] | None:
-    path = package_cache_path(parent)
+def read_package_cache(parent: str, cache_key: str) -> list[str] | None:
+    path = package_cache_path(parent, cache_key)
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -448,9 +430,9 @@ def read_package_cache(parent: str) -> list[str] | None:
         return None
     if not isinstance(data, dict):
         return None
-    if data.get("nixpkgsCacheKey") != NIXPKGS_CACHE_KEY:
+    if data.get("nixpkgsCacheKey") != cache_key:
         return None
-    if data.get("system") != current_system() or data.get("parent") != parent:
+    if data.get("system") != SYSTEM or data.get("parent") != parent:
         return None
     attr_names = data.get("attrNames")
     if not isinstance(attr_names, list) or not all(
@@ -460,11 +442,11 @@ def read_package_cache(parent: str) -> list[str] | None:
     return attr_names
 
 
-def write_package_cache(parent: str, attr_names: list[str]) -> None:
-    path = package_cache_path(parent)
+def write_package_cache(parent: str, cache_key: str, attr_names: list[str]) -> None:
+    path = package_cache_path(parent, cache_key)
     data = {
-        "nixpkgsCacheKey": NIXPKGS_CACHE_KEY,
-        "system": current_system(),
+        "nixpkgsCacheKey": cache_key,
+        "system": SYSTEM,
         "parent": parent,
         "attrNames": attr_names,
     }
@@ -481,12 +463,12 @@ def write_package_cache(parent: str, attr_names: list[str]) -> None:
 
 
 def eval_package_scope(parent: str) -> list[str] | None:
-    system = current_system()
+    ref = nixpkgs_ref()
     expr = f"""
     let
-      ref = {json.dumps(NIXPKGS_REF)};
+      ref = {json.dumps(ref)};
       parent = {json.dumps(parent)};
-      system = {json.dumps(system)};
+      system = {json.dumps(SYSTEM)};
       flake = builtins.getFlake ref;
       pkgs =
         if flake ? legacyPackages && builtins.hasAttr system flake.legacyPackages then
@@ -524,12 +506,13 @@ def eval_package_scope(parent: str) -> list[str] | None:
 
 
 def package_scope_names(parent: str) -> list[str] | None:
-    cached = read_package_cache(parent)
+    cache_key = nixpkgs_cache_key()
+    cached = read_package_cache(parent, cache_key)
     if cached is not None:
         return cached
     attr_names = eval_package_scope(parent)
     if attr_names is not None:
-        write_package_cache(parent, attr_names)
+        write_package_cache(parent, cache_key, attr_names)
     return attr_names
 
 
@@ -589,7 +572,7 @@ def main(argv: list[str]) -> int:
         if not args or not args[0]:
             usage(sys.stderr)
             return 1
-        return nix_check(["search", "--impure", NIXPKGS_REF, args[0]])
+        return nix_check(["search", "--impure", nixpkgs_ref(), args[0]])
     if cmd == "add-lib":
         return cmd_add_libraries("runtime", runtime_library_profile(), args)
     if cmd == "remove-lib":

@@ -17,8 +17,6 @@ let
   cacheEnv = {
     GOPATH = "/home/vscode/.local/share/go";
     GOBIN = "/home/vscode/.local/share/go/bin";
-    GOMODCACHE = "/home/vscode/.cache/go/pkg/mod";
-    GOCACHE = "/home/vscode/.cache/go-build";
   };
   devEnv = {
     GOTELEMETRY = "off";
@@ -29,5 +27,4 @@ in
   inherit usrPackages cacheEnv devEnv;
   storeDeps = usrPackages;
   pathSegments = [ "/home/vscode/.local/share/go/bin" ];
-  env = cacheEnv // devEnv;
 }

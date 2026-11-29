@@ -2,12 +2,9 @@
 {
   pkgs,
   lib,
-  editor,
   cache,
   system ? pkgs.stdenv.hostPlatform.system,
   nixPackage ? pkgs.nix,
-  nixpkgsRef ? "nixpkgs",
-  nixpkgsCacheKey ? nixpkgsRef,
   runtimeLibProfile ? "/home/vscode/.local/share/devpkg/runtime-libraries/profile",
   buildLibProfile ? "/home/vscode/.local/share/devpkg/build-libraries/profile",
 }:
@@ -52,25 +49,21 @@ let
     {
       name,
       scriptPath,
-      isolated ? true,
       extraSubstitutions ? "",
     }:
     pkgs.runCommand name { } ''
       mkdir -p "$out/bin"
       substitute ${scriptPath} "$out/bin/${name}" \
-        --replace-fail '#!/usr/bin/env python3' '#!${pkgs.python3}/bin/python3${lib.optionalString isolated " -I"}'
+        --replace-fail '#!/usr/bin/env python3' '#!${pkgs.python3}/bin/python3 -IB'
       chmod 0755 "$out/bin/${name}"
       ${extraSubstitutions}
     '';
 
-  guiEnvApp = writeShellApp "devcontainer-gui-env" [
-    pkgs.coreutils
-  ] ./devcontainer-gui-env/main.sh;
+  guiEnvApp = writeShellApp "devcontainer-gui-env" [ ] ./devcontainer-gui-env/main.sh;
 
   nixPostBuildApp = writePythonApp {
     name = "devcontainer-nix-post-build";
     scriptPath = ./devcontainer-nix-post-build/main.py;
-    isolated = true;
     extraSubstitutions = ''
       substituteInPlace "$out/bin/devcontainer-nix-post-build" \
         --replace-fail '@runtimeLibrary@' '${runtimeLibrary}' \
@@ -82,7 +75,6 @@ let
   runtimeApp = writePythonApp {
     name = "devcontainer-runtime";
     scriptPath = ./devcontainer-runtime/main.py;
-    isolated = true;
     extraSubstitutions = ''
       substituteInPlace "$out/bin/devcontainer-runtime" \
         --replace-fail '@runtimeLibrary@' '${runtimeLibrary}' \
@@ -101,35 +93,29 @@ let
   setUserIdApp = writePythonApp {
     name = "devcontainer-set-user-id";
     scriptPath = ./devcontainer-set-user-id/main.py;
-    isolated = true;
+    extraSubstitutions = ''
+      substituteInPlace "$out/bin/devcontainer-set-user-id" \
+        --replace-fail '@runtimeLibrary@' '${runtimeLibrary}'
+    '';
   };
-
-  projectionTargetsJson = builtins.toJSON editor.projectionTargets;
-  extensionStorePathsJson = builtins.toJSON editor.extensionStorePaths;
 
   taskRunnerApp = writePythonApp {
     name = "devcontainer-task-runner";
     scriptPath = ./devcontainer-task-runner/main.py;
-    isolated = true;
     extraSubstitutions = ''
       substituteInPlace "$out/bin/devcontainer-task-runner" \
         --replace-fail '@runtimeLibrary@' '${runtimeLibrary}' \
         --replace-fail '@guiEnv@' '${guiEnvApp}/bin/devcontainer-gui-env' \
-        --replace-fail '@nixPostBuildHook@' '${nixPostBuildApp}/bin/devcontainer-nix-post-build' \
-        --replace-fail '@projectionTargetsJson@' ${lib.escapeShellArg projectionTargetsJson} \
-        --replace-fail '@extensionStorePathsJson@' ${lib.escapeShellArg extensionStorePathsJson}
+        --replace-fail '@nixPostBuildHook@' '${nixPostBuildApp}/bin/devcontainer-nix-post-build'
     '';
   };
 
   devpkgBin = writePythonApp {
     name = "devpkg";
     scriptPath = ./devpkg/main.py;
-    isolated = true;
     extraSubstitutions = ''
       substituteInPlace "$out/bin/devpkg" \
         --replace-fail '@nix@' '${nixPackage}/bin/nix' \
-        --replace-fail '@nixpkgsRef@' ${lib.escapeShellArg nixpkgsRef} \
-        --replace-fail '@nixpkgsCacheKey@' ${lib.escapeShellArg nixpkgsCacheKey} \
         --replace-fail '@system@' ${lib.escapeShellArg system} \
         --replace-fail '@runtimeLibProfile@' ${lib.escapeShellArg runtimeLibProfile} \
         --replace-fail '@buildLibProfile@' ${lib.escapeShellArg buildLibProfile}
@@ -220,6 +206,7 @@ let
   };
 in
 {
+  inherit runtimeLibrary;
   devcontainer-entrypoint = entrypointApp;
   devcontainer-runtime = runtimeApp;
   devcontainer-nix-post-build = nixPostBuildApp;
@@ -228,15 +215,12 @@ in
   devcontainer-task-runner = taskRunnerApp;
   devpkg = devpkgApp;
 
-  baseHelpers = [
+  helpers = [
     entrypointApp
     runtimeApp
     setUserIdApp
     guiEnvApp
     devpkgApp
-  ];
-
-  editorHelpers = [
     taskRunnerApp
   ];
 }

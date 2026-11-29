@@ -4,7 +4,6 @@
   lib,
   inputs,
   cache,
-  runtime,
 }:
 let
   shellAndArchivePackages = with pkgs; [
@@ -121,8 +120,7 @@ let
       pkgs.tini
       pkgs.fontconfig
     ]
-    ++ fontPackages
-    ++ runtime.baseHelpers;
+    ++ fontPackages;
 
   defaultFontsConf = pkgs.writeText "fc-52-devcontainer-default-fonts.conf" ''
     <?xml version='1.0'?>
@@ -371,7 +369,6 @@ let
     in
     {
       inherit profileText bashrcText;
-      bashBashrcText = bashrcText;
     };
 
   fhsSymlinks = [

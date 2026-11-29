@@ -11,41 +11,45 @@
 let
   inherit (pkgs) nix2container;
   editor = import ./editor.nix { inherit pkgs lib; };
-  runtime = import ../runtime {
-    inherit
-      pkgs
-      lib
-      editor
-      cache
-      system
-      ;
-    nixPackage = foundation.wrappedNix;
-    nixpkgsRef = "path:${inputs.nixpkgs.outPath}";
-    inherit (foundation) nixpkgsCacheKey runtimeLibProfile buildLibProfile;
-  };
   foundation = import ./foundation.nix {
     inherit
       pkgs
       lib
       inputs
       cache
-      runtime
       ;
+  };
+  runtime = import ../runtime {
+    inherit
+      pkgs
+      lib
+      cache
+      system
+      ;
+    nixPackage = foundation.wrappedNix;
+    inherit (foundation) runtimeLibProfile buildLibProfile;
   };
   agents = import ./agents.nix { inherit inputs system; };
 
+  cToolchain = import ./toolchains/c.nix { inherit pkgs; };
+  rustModule = import ./toolchains/rust.nix { inherit pkgs; };
+  goToolchain = import ./toolchains/go.nix { inherit pkgs; };
+  pythonToolchain = import ./toolchains/python.nix { inherit pkgs; };
+  nodejsToolchain = import ./toolchains/nodejs.nix { inherit pkgs; };
+  nixLangToolchain = import ./toolchains/nix-lang.nix { inherit pkgs; };
+  formatsToolchain = import ./toolchains/formats.nix { inherit pkgs; };
+
   toolchainModules = [
-    (import ./toolchains/c.nix { inherit pkgs; })
-    (import ./toolchains/rust.nix { inherit pkgs; })
-    (import ./toolchains/go.nix { inherit pkgs; })
-    (import ./toolchains/python.nix { inherit pkgs; })
-    (import ./toolchains/nodejs.nix { inherit pkgs; })
-    (import ./toolchains/nix-lang.nix { inherit pkgs; })
-    (import ./toolchains/formats.nix { inherit pkgs; })
+    cToolchain
+    rustModule
+    goToolchain
+    pythonToolchain
+    nodejsToolchain
+    nixLangToolchain
+    formatsToolchain
   ];
 
-  rustToolchain = (import ./toolchains/rust.nix { inherit pkgs; }).rustToolchain;
-  nodejsToolchain = import ./toolchains/nodejs.nix { inherit pkgs; };
+  inherit (rustModule) rustToolchain;
 
   toolchainsUsrPackages = lib.concatMap (m: m.usrPackages) toolchainModules;
   toolchainsStoreDeps = lib.unique (
@@ -91,8 +95,6 @@ let
   baseLabels = {
     "org.opencontainers.image.revision" = revision;
     "org.opencontainers.image.version" = version;
-    "devcontainers.nix.revision" = revision;
-    "devcontainers.nix.version" = version;
     "devcontainers.nix.dirty" = if dirty then "true" else "false";
     "devcontainers.nix.cache-layout" = builtins.toJSON cacheLayout;
     "devcontainer.metadata" = builtins.toJSON editor.devcontainerMetadata;
@@ -159,8 +161,11 @@ let
     inherit pathSegments;
   };
 
-  usrPaths =
-    foundation.usrPackages ++ agents.allPackages ++ toolchainsUsrPackages ++ runtime.editorHelpers;
+  extensionsManifestJson = builtins.toJSON {
+    inherit (editor) projectionTargets extensionStorePaths;
+  };
+
+  usrPaths = foundation.usrPackages ++ agents.allPackages ++ toolchainsUsrPackages ++ runtime.helpers;
 
   usrRoot = pkgs.buildEnv {
     name = "devcontainer-usr";
@@ -188,7 +193,11 @@ let
         mkdir -p "$out/usr/share/devcontainer"
         ln -sfn ${inputs.nixpkgs.outPath} "$out/usr/share/devcontainer/nixpkgs"
         ln -sfn ${inputs.rust-overlay.outPath} "$out/usr/share/devcontainer/rust-overlay"
-        install -m 0644 ${../data/cache-layout.json} "$out/usr/share/devcontainer/cache-layout.json"
+        printf '%s\n' ${lib.escapeShellArg foundation.nixpkgsCacheKey} > "$out/usr/share/devcontainer/nixpkgs-cache-key"
+        printf '%s\n' ${lib.escapeShellArg extensionsManifestJson} > "$out/usr/share/devcontainer/extensions.json"
+        chmod 0644 \
+          "$out/usr/share/devcontainer/nixpkgs-cache-key" \
+          "$out/usr/share/devcontainer/extensions.json"
       ''
       + lib.concatMapStringsSep "\n" (link: ''
         mkdir -p "$out$(dirname ${lib.escapeShellArg link.target})"
@@ -498,7 +507,7 @@ let
       printf '%s' ${lib.escapeShellArg foundation.nixDaemonConf} > "$out/etc/nix/nix.conf"
       printf '%s' ${lib.escapeShellArg shellFiles.profileText} > "$out/etc/profile"
       printf '%s' ${lib.escapeShellArg shellFiles.bashrcText} > "$out/etc/bashrc"
-      printf '%s' ${lib.escapeShellArg shellFiles.bashBashrcText} > "$out/etc/bash.bashrc"
+      printf '%s' ${lib.escapeShellArg shellFiles.bashrcText} > "$out/etc/bash.bashrc"
       printf '%s' ${lib.escapeShellArg userBashrcText} > "$out/home/vscode/.bashrc"
 
       chmod 0644 \
@@ -806,13 +815,13 @@ in
   inherit
     image
     oci
+    revision
     runtime
     foundation
     agents
     editor
     rustToolchain
     toolchainsUsrPackages
-    toolchainsStoreDeps
     fullEnv
     ;
 }
