@@ -168,7 +168,21 @@ core.lib.testing.mkTest pkgs (_: {
                       'test "$XDG_RUNTIME_DIR" = /run/user/1000 && '
                       'test "$(stat -c %a "$XDG_RUNTIME_DIR")" = 700 && '
                       'test -s /etc/machine-id && '
-                      'cmp -s /etc/machine-id /var/lib/dbus/machine-id'
+                      'cmp -s /etc/machine-id /var/lib/dbus/machine-id && '
+                      'test "$(cat /etc/timezone)" = UTC && '
+                      'test "$(date -d @0 +%z)" = +0000'
+                  )
+              ),
+              timeout=60,
+          )
+
+          machine.succeed(
+              as_desktop(
+                  f"docker run --rm -e TZ=Asia/Tokyo {IMAGE_REF} bash -euo pipefail -c "
+                  + q(
+                      'test "$(cat /etc/timezone)" = Asia/Tokyo && '
+                      'test "$(env -u TZ date -d @0 +%z)" = +0900 && '
+                      'test "$(node -p "Intl.DateTimeFormat().resolvedOptions().timeZone")" = Asia/Tokyo'
                   )
               ),
               timeout=60,

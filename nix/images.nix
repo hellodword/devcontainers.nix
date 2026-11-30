@@ -489,7 +489,11 @@ let
       ln -sfn ${pkgs.iana-etc}/etc/protocols "$out/etc/protocols"
       ln -sfn ${pkgs.mailcap}/etc/mime.types "$out/etc/mime.types"
       ln -sfn ${pkgs.tzdata}/share/zoneinfo "$out/etc/zoneinfo"
-      ln -sfn /etc/zoneinfo/UTC "$out/etc/localtime"
+      ln -sfn /etc/zoneinfo/UTC "$out/var/lib/devcontainer/localtime"
+      printf 'UTC\n' > "$out/var/lib/devcontainer/timezone"
+      chmod 0644 "$out/var/lib/devcontainer/timezone"
+      ln -sfn /var/lib/devcontainer/localtime "$out/etc/localtime"
+      ln -sfn /var/lib/devcontainer/timezone "$out/etc/timezone"
       ln -sfn ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-certificates.crt"
 
       cp -a --no-preserve=mode,ownership ${foundation.fontsRoot}/. "$out/"
@@ -589,6 +593,24 @@ let
       path = filesystemRoot;
       regex = "^${filesystemRoot}/var/lib/devcontainer/machine-id$";
       mode = "0444";
+      uid = 1000;
+      gid = 1000;
+      uname = "vscode";
+      gname = "vscode";
+    }
+    {
+      path = filesystemRoot;
+      regex = "^${filesystemRoot}/var/lib/devcontainer/localtime$";
+      mode = "";
+      uid = 1000;
+      gid = 1000;
+      uname = "vscode";
+      gname = "vscode";
+    }
+    {
+      path = filesystemRoot;
+      regex = "^${filesystemRoot}/var/lib/devcontainer/timezone$";
+      mode = "0644";
       uid = 1000;
       gid = 1000;
       uname = "vscode";

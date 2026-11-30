@@ -105,6 +105,7 @@ def main(argv: list[str]) -> int:
 
         state.ensure_xdg(os.environ, runtime_dir)
         state.ensure_machine_id(root, mounts)
+        state.ensure_timezone(root, mounts, os.environ)
         state.refresh_local_cache(
             os.environ, mounts=mounts, post_build_hook=POST_BUILD_HOOK
         )

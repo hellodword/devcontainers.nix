@@ -277,6 +277,15 @@ let
         unset -f __devcontainer_append_path 2>/dev/null || true
         unset __devcontainer_path __devcontainer_ifs __seg
       '';
+      timezoneBlock = ''
+        if [ -z "''${TZ+x}" ] && [ -r /etc/timezone ]; then
+          IFS= read -r __devcontainer_tz < /etc/timezone || true
+          if [ -n "$__devcontainer_tz" ] && [ "$__devcontainer_tz" != "UTC" ]; then
+            export TZ="$__devcontainer_tz"
+          fi
+          unset __devcontainer_tz
+        fi
+      '';
       guiSourceBlock = ''
         __gui_env="''${DEVCONTAINER_GUI_ENV_FILE:-''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/devcontainer-gui-env.sh}"
         if [ -r "$__gui_env" ]; then
@@ -335,6 +344,7 @@ let
       profileText = ''
         # System profile for devcontainers.nix images.
         ${exportBlock}
+        ${timezoneBlock}
         ${pathBlock}
         ${guiSourceBlock}
 
@@ -364,6 +374,7 @@ let
           *) return 0 2>/dev/null || exit 0 ;;
         esac
         ${exportBlock}
+        ${timezoneBlock}
         ${pathBlock}
         ${guiSourceBlock}
         ${interactiveBlock}

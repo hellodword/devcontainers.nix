@@ -275,6 +275,54 @@ def ensure_machine_id(root: Path, mounts: set[Path]) -> None:
                 temporary.unlink(missing_ok=True)
 
 
+def ensure_timezone(root: Path, mounts: set[Path], environ: dict[str, str]) -> None:
+    raw_tz = environ.get("TZ", "").lstrip(":").strip()
+    if not raw_tz:
+        return
+    try:
+        zoneinfo_root = (root / "etc/zoneinfo").resolve(strict=True)
+        resolved = (zoneinfo_root / raw_tz).resolve(strict=True)
+    except OSError:
+        return
+    if not resolved.is_relative_to(zoneinfo_root) or not resolved.is_file():
+        return
+    zone = resolved.relative_to(zoneinfo_root).as_posix()
+    state_dir = root / "var/lib/devcontainer"
+    localtime_target = state_dir / "localtime"
+    timezone_target = state_dir / "timezone"
+    if any(
+        on_mount(p, mounts)
+        for p in (
+            root / "etc/localtime",
+            root / "etc/timezone",
+            localtime_target,
+            timezone_target,
+        )
+    ):
+        return
+    if not _is_writable_dir(state_dir):
+        return
+    link_dest = f"/etc/zoneinfo/{zone}"
+    try:
+        current_link = os.readlink(localtime_target)
+    except OSError:
+        current_link = None
+    if current_link != link_dest:
+        tmp_link = state_dir / f".localtime-{secrets.token_hex(8)}.tmp"
+        try:
+            os.symlink(link_dest, tmp_link)
+            os.replace(tmp_link, localtime_target)
+        finally:
+            tmp_link.unlink(missing_ok=True)
+    try:
+        current_tz = timezone_target.read_text(encoding="utf-8")
+    except OSError:
+        current_tz = None
+    desired_tz = f"{zone}\n"
+    if current_tz != desired_tz:
+        _atomic_write_text(timezone_target, desired_tz)
+
+
 def ensure_xdg(environ: dict[str, str], runtime_dir: str | None = None) -> None:
     home = environ.get("HOME", "")
     for name, suffix in {

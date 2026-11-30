@@ -136,8 +136,13 @@ devc() {
   image_id="$(jq -er '.[0].Id' <<<"$inspect_json")" || return 1
   layout_json="$(jq -er '.[0].Config.Labels["devcontainers.nix.cache-layout"]' <<<"$inspect_json")" || return 1
 
-  local -a ro_mounts=() cache_mounts=()
-  local guard id target mode
+  local -a ro_mounts=() cache_mounts=() tz_args=()
+  local guard id target mode tz_target
+  if [[ -n "${TZ:-}" ]]; then
+    tz_args=(-e "TZ=$TZ")
+  elif tz_target="$(realpath -e /etc/localtime 2>/dev/null)" && [[ "$tz_target" == */zoneinfo/* ]]; then
+    tz_args=(-e "TZ=${tz_target#*/zoneinfo/}")
+  fi
   for guard in .devcontainer AGENTS.md .agents; do
     [[ -e "$workdir/$guard" ]] && ro_mounts+=(-v "$(realpath "$workdir/$guard"):/workspaces/$repo_name/$guard:ro")
   done
@@ -169,6 +174,7 @@ devc() {
     -v "${XDG_DATA_HOME:-$HOME/.local/share}/opencode:/home/vscode/.local/share/opencode" \
     -v "${XDG_STATE_HOME:-$HOME/.local/state}/opencode:/home/vscode/.local/state/opencode" \
     "${cache_mounts[@]}" \
+    "${tz_args[@]}" \
     -w "/workspaces/$repo_name" \
     "$image_id" \
     "${@:-bash}"
