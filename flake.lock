@@ -42,19 +42,19 @@
       },
       "locked": {
         "dir": "infra",
-        "lastModified": 1796099510,
-        "narHash": "sha256-lNSFYATE/D2fgDyRVh45dnaTuMwhq3usYNF6A+OblzI=",
-        "ref": "master",
-        "rev": "b12850b4abf81be780decb04b170bbdc2c3da2cb",
-        "revCount": 1534,
-        "type": "git",
-        "url": "https://github.com/hellodword/nixos-config.git"
+        "lastModified": 1796190294,
+        "narHash": "sha256-6W4v8Fglv9FqwN8o5/PP1vffzfk4zOorR91SjmsmXJo=",
+        "owner": "hellodword",
+        "repo": "nixos-config",
+        "rev": "191640c3da96e4b240fea1a4656cd4c4881cd89c",
+        "type": "github"
       },
       "original": {
         "dir": "infra",
+        "owner": "hellodword",
         "ref": "master",
-        "type": "git",
-        "url": "https://github.com/hellodword/nixos-config.git"
+        "repo": "nixos-config",
+        "type": "github"
       }
     },
     "crane": {
