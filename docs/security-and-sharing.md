@@ -119,64 +119,44 @@ Run `devcontainer-runtime prune-caches` inside an unprivileged `docker run --rm 
 
 ---
 
-## Reference `docker run` Shell Function
+## Host Launcher Integration Contract
+
+Host wrappers launching `ghcr.io/hellodword/devcontainers-dev:latest` directly via `docker run` interact with the image through explicit metadata and environment contracts:
+
+| Boundary                     | Host Launcher Responsibility                                                                                                                                                                                                |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Image pinning                | Inspect the local tag once to resolve `.Id` and `Config.Labels["devcontainers.nix.cache-layout"]`, then invoke `docker run --pull=never` against that immutable image ID                                                    |
+| Workspace & `:ro` guards     | Mount the primary repository at `/workspaces/<repo>` (`-w /workspaces/<repo>`) and any additional peer repositories at `/workspaces/<peer>`, overlaying `:ro` bind mounts on existing `.devcontainer` and shared rule paths |
+| Cache pools                  | Validate `mounts[]` (`id`, `target` under `/home/vscode/` or `/var/cache/`, octal `mode`) and bind `~/.local/state/devcontainers/cache/<id>:<target>`                                                                       |
+| Runtime endpoints & timezone | Pass optional `DEVCONTAINER_LOCAL_CACHE_ADDR`, `DEVCONTAINER_HOST_STORE_CACHE_ADDR` (omitted under `--network=none`), and IANA `TZ`                                                                                         |
+
+Minimal standalone `docker run` invocation:
 
 ```bash
-devc() {
-  local image="ghcr.io/hellodword/devcontainers-dev:latest"
-  local workdir repo_name state_root inspect_json image_id layout_json
-  workdir="$(pwd -P)" || return 1
-  repo_name="$(basename "$workdir")"
-  state_root="${XDG_STATE_HOME:-$HOME/.local/state}/devcontainers"
+image="ghcr.io/hellodword/devcontainers-dev:latest"
+inspect_json="$(docker image inspect "$image")"
+image_id="$(jq -er '.[0].Id' <<<"$inspect_json")"
+layout_json="$(jq -er '.[0].Config.Labels["devcontainers.nix.cache-layout"]' <<<"$inspect_json")"
+workdir="$(pwd -P)"
+repo_name="$(basename "$workdir")"
+state_root="${XDG_STATE_HOME:-$HOME/.local/state}/devcontainers"
 
-  if ! docker image inspect "$image" >/dev/null 2>&1; then
-    docker image pull "$image" || return 1
-  fi
-  inspect_json="$(docker image inspect "$image")" || return 1
-  image_id="$(jq -er '.[0].Id' <<<"$inspect_json")" || return 1
-  layout_json="$(jq -er '.[0].Config.Labels["devcontainers.nix.cache-layout"]' <<<"$inspect_json")" || return 1
+ro_mounts=()
+[[ -e "$workdir/.devcontainer" ]] && ro_mounts+=(-v "$(realpath -e -- "$workdir/.devcontainer"):/workspaces/$repo_name/.devcontainer:ro")
 
-  local -a ro_mounts=() cache_mounts=() tz_args=()
-  local guard id target mode tz_target
-  if [[ -n "${TZ:-}" ]]; then
-    tz_args=(-e "TZ=$TZ")
-  elif tz_target="$(realpath -e /etc/localtime 2>/dev/null)" && [[ "$tz_target" == */zoneinfo/* ]]; then
-    tz_args=(-e "TZ=${tz_target#*/zoneinfo/}")
-  fi
-  for guard in .devcontainer AGENTS.md .agents; do
-    [[ -e "$workdir/$guard" ]] && ro_mounts+=(-v "$(realpath "$workdir/$guard"):/workspaces/$repo_name/$guard:ro")
-  done
+cache_mounts=()
+while IFS=$'\t' read -r id target mode; do
+  install -d -m "$mode" "$state_root/cache/$id"
+  cache_mounts+=(-v "$state_root/cache/$id:$target")
+done < <(jq -er '.mounts[] | [.id, .target, .mode] | @tsv' <<<"$layout_json")
 
-  for dir in \
-    "$HOME/.codex" \
-    "$HOME/.gemini" \
-    "${XDG_CONFIG_HOME:-$HOME/.config}/opencode" \
-    "${XDG_DATA_HOME:-$HOME/.local/share}/opencode" \
-    "${XDG_STATE_HOME:-$HOME/.local/state}/opencode" \
-    "$state_root/cache"; do
-    [[ -d "$dir" ]] || install -d -m 0700 "$dir" || return 1
-  done
-
-  while IFS=$'\t' read -r id target mode; do
-    [[ -d "$state_root/cache/$id" ]] || install -d -m "$mode" "$state_root/cache/$id" || return 1
-    cache_mounts+=(-v "$state_root/cache/$id:$target")
-  done < <(printf '%s\n' "$layout_json" | jq -er '.mounts[] | [.id, .target, .mode] | @tsv')
-
-  docker run --rm -it --pull=never --init \
-    --name "${repo_name}-$(od -vAn -N4 -tx1 /dev/urandom | tr -d ' \n' | tr '[:lower:]' '[:upper:]')" \
-    --cap-drop=ALL \
-    --security-opt=no-new-privileges:true \
-    -v "$workdir:/workspaces/$repo_name" \
-    "${ro_mounts[@]}" \
-    -v "$HOME/.codex:/home/vscode/.codex" \
-    -v "$HOME/.gemini:/home/vscode/.gemini" \
-    -v "${XDG_CONFIG_HOME:-$HOME/.config}/opencode:/home/vscode/.config/opencode" \
-    -v "${XDG_DATA_HOME:-$HOME/.local/share}/opencode:/home/vscode/.local/share/opencode" \
-    -v "${XDG_STATE_HOME:-$HOME/.local/state}/opencode:/home/vscode/.local/state/opencode" \
-    "${cache_mounts[@]}" \
-    "${tz_args[@]}" \
-    -w "/workspaces/$repo_name" \
-    "$image_id" \
-    "${@:-bash}"
-}
+docker run --rm -it --pull=never --init \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  -v "$workdir:/workspaces/$repo_name" \
+  "${ro_mounts[@]}" \
+  "${cache_mounts[@]}" \
+  -w "/workspaces/$repo_name" \
+  "$image_id" \
+  bash
 ```

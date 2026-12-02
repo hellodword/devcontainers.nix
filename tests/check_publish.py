@@ -351,6 +351,43 @@ def verify_publish_state_machine(
             wrong_rev_res.stderr
         )
 
+        lock_data = json.loads((REPO_ROOT / "flake.lock").read_text(encoding="utf-8"))
+        locked_core_sha = lock_data["nodes"][
+            lock_data["nodes"][lock_data.get("root", "root")]["inputs"]["core"]
+        ]["locked"]["rev"]
+        drifted_action_sha = ("b" if locked_core_sha[0] != "b" else "c") * 40
+        mismatch_action_res = subprocess.run(
+            [
+                str(publish_bin),
+                "--oci-dir",
+                str(oci_v1),
+                "--registry",
+                registry_addr,
+                "--repository",
+                repo_name,
+                "--commit-sha",
+                sha1,
+                "--git-remote",
+                str(bare_remote),
+                "--flake-lock",
+                str(REPO_ROOT / "flake.lock"),
+                "--action-sha",
+                drifted_action_sha,
+                "--tls-verify",
+                "false",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert mismatch_action_res.returncode != 0, (
+            "Expected mismatched --action-sha against flake.lock core to be rejected"
+        )
+        assert "does not match locked core commit" in mismatch_action_res.stderr, (
+            mismatch_action_res.stderr
+        )
+
         # 1. Initial publish & exact digest preservation across :sha-<commit> and :latest.
         res1 = run_publish_cli(
             publish_bin,
@@ -368,14 +405,14 @@ def verify_publish_state_machine(
                 "--flake-lock",
                 str(REPO_ROOT / "flake.lock"),
                 "--action-sha",
-                "a" * 40,
+                locked_core_sha,
                 "--tls-verify",
                 "false",
             ],
             env=os.environ | {"GITHUB_STEP_SUMMARY": str(summary_md)},
         )
-        assert len(res1["coreSha"]) == 40, res1
-        assert res1["actionSha"] == "a" * 40, res1
+        assert res1["coreSha"] == locked_core_sha, res1
+        assert res1["actionSha"] == locked_core_sha, res1
         for tag in (f"sha-{sha1}", "latest"):
             assert res1["tags"][tag]["status"] == "published", res1
             assert (

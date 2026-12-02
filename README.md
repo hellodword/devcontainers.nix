@@ -56,6 +56,8 @@ Run the full repository verification suite (formatting, static checks, OCI layou
 
 ```bash
 nix run .#verify
+# Validate against a local unpushed core infra checkout without modifying flake.lock:
+nix run .#verify -- --override-input core "git+file:///workspaces/nixos-config?dir=infra"
 ```
 
 ## Image Tags and Digest Pinning

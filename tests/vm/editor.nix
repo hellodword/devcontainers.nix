@@ -504,6 +504,7 @@ let
     if __name__ == "__main__":
         raise SystemExit(main())
   '';
+  hostModules = import ./host-modules.nix;
 in
 core.lib.testing.mkTest pkgs (
   { ... }:
@@ -517,12 +518,12 @@ core.lib.testing.mkTest pkgs (
       { pkgs, ... }:
       {
         imports = [
-          (core.lib.testing.mkContainerHostModule {
+          (hostModules.mkContainerHostModule {
             user = "desktop";
             uid = 1000;
             gid = 1000;
           })
-          (core.lib.testing.mkSwayEditorModule {
+          (hostModules.mkSwayEditorModule {
             user = "desktop";
             uid = 1000;
             gid = 1000;

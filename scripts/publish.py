@@ -341,7 +341,16 @@ def _publish_with_auth(
     expected = local_digests["latest"]
     verify_release_image_labels(oci_dir, expected, commit_sha)
     core_sha = read_locked_core_sha(args.flake_lock)
-    action_sha = args.action_sha
+    action_sha = args.action_sha.strip().lower()
+    if action_sha:
+        if not HEX40_RE.match(action_sha):
+            raise PublishError(
+                f"--action-sha must be a 40-character lowercase hex SHA, got {args.action_sha!r}"
+            )
+        if core_sha != "unknown" and action_sha != core_sha:
+            raise PublishError(
+                f"CI action commit ({action_sha}) does not match locked core commit in {args.flake_lock} ({core_sha})"
+            )
 
     tags_report: dict[str, dict[str, str]] = {}
 

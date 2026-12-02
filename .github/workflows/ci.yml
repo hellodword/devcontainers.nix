@@ -20,20 +20,32 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Check out core infra repository
-        uses: actions/checkout@v7
-        with:
-          repository: hellodword/nixos-config
-          ref: master
-          path: core
-          sparse-checkout: infra
-          persist-credentials: false
-
       - name: Check out devcontainers.nix
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           path: project
+          persist-credentials: false
+
+      - name: Resolve locked core infra revision
+        id: core
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(jq -er '.nodes[.nodes.root.inputs.core // "core"].locked.rev' project/flake.lock)"
+          if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid core.locked.rev in project/flake.lock: $rev" >&2
+            exit 1
+          fi
+          printf 'rev=%s\n' "$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Check out locked core infra repository
+        uses: actions/checkout@v7
+        with:
+          repository: hellodword/nixos-config
+          ref: ${{ steps.core.outputs.rev }}
+          path: core
+          sparse-checkout: infra
           persist-credentials: false
 
       - name: Verify manifest, publish signed cache, and release OCI tags

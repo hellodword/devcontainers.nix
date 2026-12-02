@@ -60,6 +60,7 @@ let
         entries = list(pathlib.Path(root).iterdir())
         assert len(entries) == EXPECTED_EXT_COUNT and all(e.is_symlink() for e in entries), (root, len(entries))
   '';
+  hostModules = import ./host-modules.nix;
 in
 core.lib.testing.mkTest pkgs (_: {
   name = "devcontainers-containers-workflow";
@@ -70,7 +71,7 @@ core.lib.testing.mkTest pkgs (_: {
     { pkgs, ... }:
     {
       imports = [
-        (core.lib.testing.mkContainerHostModule {
+        (hostModules.mkContainerHostModule {
           user = "desktop";
           uid = 1000;
           gid = 1000;

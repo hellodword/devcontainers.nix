@@ -132,12 +132,37 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Git checkout root directory (defaults to enclosing Git repository root)",
     )
+    parser.add_argument(
+        "--override-input",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("INPUT", "REF"),
+        help="Override a flake input without modifying flake.lock (repeatable)",
+    )
     args = parser.parse_args(argv)
     project_dir = resolve_project_dir(args.project_dir)
+    override_args: list[str] = []
+    for input_name, input_ref in args.override_input:
+        if (
+            not input_name
+            or input_name.startswith("-")
+            or not input_ref
+            or input_ref.startswith("-")
+        ):
+            parser.error("invalid --override-input arguments")
+        override_args.extend(["--override-input", input_name, input_ref])
 
     log_step("1. Evaluating flake outputs, formatting, lint, and runtime cache checks")
     run_checked(
-        ["nix", "flake", "check", "--no-build", "--no-update-lock-file"],
+        [
+            "nix",
+            "flake",
+            "check",
+            "--no-build",
+            "--no-update-lock-file",
+            *override_args,
+        ],
         cwd=project_dir,
     )
     run_checked(
@@ -146,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
             "build",
             "--no-link",
             "--no-update-lock-file",
+            *override_args,
             ".#checks.x86_64-linux.formatting",
             ".#checks.x86_64-linux.lint",
             ".#checks.x86_64-linux.runtime-cache",
@@ -153,26 +179,31 @@ def main(argv: list[str] | None = None) -> int:
         cwd=project_dir,
     )
 
-    log_step("2. Evaluating CI manifest under clean nixpkgs environment")
-    nix_ci = shutil.which("nix-ci")
-    if not nix_ci:
-        raise RuntimeError("nix-ci binary not found in PATH")
-    with (
-        sanitized_nixpkgs_env() as clean_env,
-        tempfile.TemporaryDirectory(prefix="devcontainers-verify-ci-") as ci_state,
-    ):
-        run_checked(
-            [
-                nix_ci,
-                "evaluate",
-                "--project-dir",
-                str(project_dir),
-                "--state",
-                ci_state,
-            ],
-            cwd=project_dir,
-            env=clean_env,
+    if override_args:
+        log_step(
+            "2. Skipping standalone nix-ci evaluate (CI manifest verified under --override-input via lint)"
         )
+    else:
+        log_step("2. Evaluating CI manifest under clean nixpkgs environment")
+        nix_ci = shutil.which("nix-ci")
+        if not nix_ci:
+            raise RuntimeError("nix-ci binary not found in PATH")
+        with (
+            sanitized_nixpkgs_env() as clean_env,
+            tempfile.TemporaryDirectory(prefix="devcontainers-verify-ci-") as ci_state,
+        ):
+            run_checked(
+                [
+                    nix_ci,
+                    "evaluate",
+                    "--project-dir",
+                    str(project_dir),
+                    "--state",
+                    ci_state,
+                ],
+                cwd=project_dir,
+                env=clean_env,
+            )
 
     log_step(
         "3. Building shared packages.oci, verifying OCI layout, and running release check"
@@ -184,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
             "--no-link",
             "--print-out-paths",
             "--no-update-lock-file",
+            *override_args,
             ".#oci",
         ],
         cwd=project_dir,
@@ -195,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
             "build",
             "--no-link",
             "--no-update-lock-file",
+            *override_args,
             ".#checks.x86_64-linux.publish",
         ],
         cwd=project_dir,
@@ -208,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
             "build",
             "--no-link",
             "--no-update-lock-file",
+            *override_args,
             *[f".#checks.x86_64-linux.{name}.driver" for name in vm_attrs],
         ],
         cwd=project_dir,
@@ -225,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--no-link",
                 "--print-build-logs",
                 "--no-update-lock-file",
+                *override_args,
                 f".#checks.x86_64-linux.{name}",
             ],
             cwd=project_dir,

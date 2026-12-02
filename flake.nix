@@ -2,7 +2,7 @@
   description = "Modular Nix/OCI development container image";
 
   inputs = {
-    core.url = "git+https://github.com/hellodword/nixos-config.git?ref=master&dir=infra";
+    core.url = "github:hellodword/nixos-config/master?dir=infra";
     nixpkgs.follows = "core/nixpkgs";
 
     rust-overlay = {
@@ -145,7 +145,7 @@
           pkgs.nix
         ];
         text = ''
-          exec ${pkgs.bash}/bin/bash ${core}/scripts/nix-cache.sh \
+          exec ${pkgs.bash}/bin/bash ${core.lib.cache.nixCacheScript} \
             --config-file ${cacheScopesFile} \
             --fragment-name "devcontainers-nix-cache.conf" \
             "$@"
