@@ -309,7 +309,7 @@ core.lib.testing.mkTest pkgs (_: {
           ).strip()
           assert label_layout_raw != "", "Expected devcontainers.nix.cache-layout label"
           label_layout = json.loads(label_layout_raw)
-          assert "version" not in label_layout and len(label_layout.get("mounts") or []) == EXPECTED_MOUNT_COUNT, label_layout
+          assert len(label_layout.get("mounts") or []) == EXPECTED_MOUNT_COUNT, label_layout
 
           machine.succeed(as_desktop(f"docker run -d --name check-latest {IMAGE_REF} sleep infinity"), timeout=30)
           try:

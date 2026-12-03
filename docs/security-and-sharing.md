@@ -45,7 +45,7 @@ In Linux VFS, bind-mounting a file or directory onto a target path requires an e
 
 ## Declarative Cache Contract (`data/cache-layout.json`)
 
-Instead of bind-mounting the entire `/home/vscode/.cache` directory (which would mix cross-project bytecode/typecheck caches, executable shims, and single-container SQLite databases), `devcontainers.nix` publishes an explicit flat cache contract in [`data/cache-layout.json`](../data/cache-layout.json).
+`devcontainers.nix` keeps `/home/vscode/.cache` container-private so cross-project bytecode and typecheck caches, executable shims, and single-container SQLite databases never mix across containers. It declares per-tool cache pools, mount targets, and rules for concurrency and reclamation in [`data/cache-layout.json`](../data/cache-layout.json).
 
 ### Consuming the Contract
 

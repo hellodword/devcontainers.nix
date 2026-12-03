@@ -14,7 +14,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}\Z")
+MAX_LOCK_INPUT_HOPS = 256
 NOT_FOUND_PATTERNS = (
     "manifest unknown",
     "name unknown",
@@ -62,20 +63,47 @@ def parse_local_oci_digests(oci_dir: Path) -> dict[str, str]:
 
 
 def read_locked_core_sha(flake_lock: Path) -> str:
-    if not flake_lock.is_file():
-        return "unknown"
     try:
+        if not flake_lock.is_file():
+            return "unknown"
         data = json.loads(flake_lock.read_text(encoding="utf-8"))
+        nodes = data["nodes"]
         root_name = data.get("root", "root")
-        core_node = data["nodes"][root_name]["inputs"]["core"]
-        if isinstance(core_node, list):
+        if not isinstance(nodes, dict) or not isinstance(root_name, str):
+            return "unknown"
+
+        visited: set[tuple[str, str]] = set()
+        remaining_hops = MAX_LOCK_INPUT_HOPS
+
+        def resolve_input(node: str, name: str) -> str:
+            nonlocal remaining_hops
+            if remaining_hops == 0:
+                raise ValueError("core input exceeds the hop limit")
+            remaining_hops -= 1
+            target = nodes[node]["inputs"][name]
+            if isinstance(target, str):
+                return target
+            if not isinstance(target, list) or not target:
+                raise ValueError("expected a node name or non-empty follows path")
+
+            edge = (node, name)
+            if edge in visited:
+                raise ValueError("cyclic follows path")
+            visited.add(edge)
+            # A follows path starts at the lock root, even inside another path.
             node = root_name
-            for part in core_node:
-                node = data["nodes"][node]["inputs"][part]
-            core_node = node
-        return str(data["nodes"][core_node]["locked"]["rev"])
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            for part in target:
+                if not isinstance(part, str):
+                    raise TypeError("expected an input name in follows path")
+                node = resolve_input(node, part)
+            visited.remove(edge)
+            return node
+
+        core_node = resolve_input(root_name, "core")
+        rev = nodes[core_node]["locked"]["rev"]
+    except (OSError, KeyError, TypeError, ValueError):
         return "unknown"
+    return rev if isinstance(rev, str) and HEX40_RE.match(rev) else "unknown"
 
 
 def skopeo_auth_args(authfile: Path | None) -> list[str]:
@@ -335,23 +363,26 @@ def _publish_with_auth(
     tls_verify: bool,
     authfile: Path | None,
 ) -> dict:
-    image_base = f"{args.registry}/{args.repository}"
-
-    local_digests = parse_local_oci_digests(oci_dir)
-    expected = local_digests["latest"]
-    verify_release_image_labels(oci_dir, expected, commit_sha)
     core_sha = read_locked_core_sha(args.flake_lock)
     action_sha = args.action_sha.strip().lower()
-    if action_sha:
+    if args.action_sha:
         if not HEX40_RE.match(action_sha):
             raise PublishError(
                 f"--action-sha must be a 40-character lowercase hex SHA, got {args.action_sha!r}"
             )
-        if core_sha != "unknown" and action_sha != core_sha:
+        if not HEX40_RE.match(core_sha):
+            raise PublishError(
+                f"--action-sha requires a valid locked core revision (40 lowercase hex characters) in {args.flake_lock}"
+            )
+        if action_sha != core_sha:
             raise PublishError(
                 f"CI action commit ({action_sha}) does not match locked core commit in {args.flake_lock} ({core_sha})"
             )
 
+    image_base = f"{args.registry}/{args.repository}"
+    local_digests = parse_local_oci_digests(oci_dir)
+    expected = local_digests["latest"]
+    verify_release_image_labels(oci_dir, expected, commit_sha)
     tags_report: dict[str, dict[str, str]] = {}
 
     sha_tag = f"sha-{commit_sha}"
@@ -460,7 +491,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to flake.lock for recording locked core revision",
     )
     parser.add_argument(
-        "--action-sha", default="", help="Running CI composite action commit SHA"
+        "--action-sha",
+        default="",
+        help="Running CI composite action commit SHA (must match the locked core revision)",
     )
     parser.add_argument(
         "--tls-verify",

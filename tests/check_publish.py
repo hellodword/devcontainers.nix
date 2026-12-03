@@ -17,6 +17,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -257,6 +258,48 @@ def run_publish_cli(
     return json.loads(out)
 
 
+def core_lock(rev: object) -> dict:
+    return {
+        "nodes": {
+            "root": {"inputs": {"core": "core"}},
+            "core": {"locked": {"rev": rev}},
+        }
+    }
+
+
+def invalid_core_locks(work_dir: Path) -> Iterator[Path]:
+    def follows_lock(**inputs: object) -> str:
+        root = {"inputs": inputs, "locked": {"rev": "a" * 40}}
+        return json.dumps({"version": 7, "root": "root", "nodes": {"root": root}})
+
+    yield work_dir / "missing.lock"
+    directory = work_dir / "dir.lock"
+    directory.mkdir(exist_ok=True)
+    yield directory
+    for name, contents in {
+        "malformed.lock": "{",
+        "non-object.lock": "[]",
+        "non-object-nodes.lock": json.dumps({"nodes": []}),
+        "non-string-root.lock": json.dumps({**core_lock("a" * 40), "root": []}),
+        "missing-core.lock": json.dumps(
+            {"nodes": {"root": {"inputs": {"core": "core"}}}}
+        ),
+        "empty-follows.lock": follows_lock(core=[]),
+        "missing-followed-input.lock": follows_lock(core=["missing"]),
+        "non-string-follows.lock": follows_lock(core=["alias"], alias=[1]),
+        "non-string-target.lock": follows_lock(core=["alias"], alias=1),
+        "follows-cycle.lock": follows_lock(core=["alias"], alias=["core"]),
+        "short-rev.lock": json.dumps(core_lock("abc123")),
+        "nonhex-rev.lock": json.dumps(core_lock("g" * 40)),
+        "uppercase-rev.lock": json.dumps(core_lock("A" * 40)),
+        "numeric-rev.lock": json.dumps(core_lock(int("1" * 40))),
+        "newline-rev.lock": json.dumps(core_lock("a" * 40 + "\n")),
+    }.items():
+        path = work_dir / name
+        path.write_text(contents, encoding="utf-8")
+        yield path
+
+
 def verify_publish_state_machine(
     work_dir: Path, publish_bin: Path, real_oci_dir: Path | None
 ) -> None:
@@ -351,63 +394,62 @@ def verify_publish_state_machine(
             wrong_rev_res.stderr
         )
 
-        lock_data = json.loads((REPO_ROOT / "flake.lock").read_text(encoding="utf-8"))
+        repo_lock = REPO_ROOT / "flake.lock"
+        lock_data = json.loads(repo_lock.read_text(encoding="utf-8"))
         locked_core_sha = lock_data["nodes"][
             lock_data["nodes"][lock_data.get("root", "root")]["inputs"]["core"]
         ]["locked"]["rev"]
         drifted_action_sha = ("b" if locked_core_sha[0] != "b" else "c") * 40
-        mismatch_action_res = subprocess.run(
-            [
-                str(publish_bin),
-                "--oci-dir",
-                str(oci_v1),
-                "--registry",
-                registry_addr,
-                "--repository",
-                repo_name,
-                "--commit-sha",
-                sha1,
-                "--git-remote",
-                str(bare_remote),
-                "--flake-lock",
-                str(REPO_ROOT / "flake.lock"),
-                "--action-sha",
-                drifted_action_sha,
-                "--tls-verify",
-                "false",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
+        publish_args = [
+            "--oci-dir",
+            str(oci_v1),
+            "--registry",
+            registry_addr,
+            "--repository",
+            repo_name,
+            "--commit-sha",
+            sha1,
+            "--git-remote",
+            str(bare_remote),
+            "--tls-verify",
+            "false",
+        ]
+        rejected_pins = [
+            (path, locked_core_sha, "valid locked core revision")
+            for path in invalid_core_locks(work_dir)
+        ]
+        rejected_pins.append(
+            (repo_lock, drifted_action_sha, "does not match locked core commit")
         )
-        assert mismatch_action_res.returncode != 0, (
-            "Expected mismatched --action-sha against flake.lock core to be rejected"
-        )
-        assert "does not match locked core commit" in mismatch_action_res.stderr, (
-            mismatch_action_res.stderr
-        )
+        for lock, action_sha, error in rejected_pins:
+            rejected = subprocess.run(
+                [
+                    str(publish_bin),
+                    *publish_args,
+                    "--flake-lock",
+                    str(lock),
+                    "--action-sha",
+                    action_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            assert rejected.returncode == 2 and error in rejected.stderr, (
+                lock,
+                rejected,
+            )
 
         # 1. Initial publish & exact digest preservation across :sha-<commit> and :latest.
         res1 = run_publish_cli(
             publish_bin,
             [
-                "--oci-dir",
-                str(oci_v1),
-                "--registry",
-                registry_addr,
-                "--repository",
-                repo_name,
-                "--commit-sha",
-                sha1,
-                "--git-remote",
-                str(bare_remote),
+                *publish_args,
                 "--flake-lock",
-                str(REPO_ROOT / "flake.lock"),
+                str(repo_lock),
                 "--action-sha",
                 locked_core_sha,
-                "--tls-verify",
-                "false",
             ],
             env=os.environ | {"GITHUB_STEP_SUMMARY": str(summary_md)},
         )
@@ -429,23 +471,9 @@ def verify_publish_state_machine(
         # 2. Idempotent rerun on same commit -> immutable tag reused, digest unchanged.
         res2 = run_publish_cli(
             publish_bin,
-            [
-                "--oci-dir",
-                str(oci_v1),
-                "--registry",
-                registry_addr,
-                "--repository",
-                repo_name,
-                "--commit-sha",
-                sha1,
-                "--git-remote",
-                str(bare_remote),
-                "--flake-lock",
-                str(REPO_ROOT / "flake.lock"),
-                "--tls-verify",
-                "false",
-            ],
+            [*publish_args, "--flake-lock", str(work_dir / "missing.lock")],
         )
+        assert res2["coreSha"] == "unknown" and res2["actionSha"] == "", res2
         assert res2["tags"][f"sha-{sha1}"]["status"] == "reused", res2
         assert res2["tags"]["latest"]["status"] == "published", res2
 

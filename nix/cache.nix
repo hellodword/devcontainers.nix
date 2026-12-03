@@ -19,26 +19,7 @@ let
     ];
   };
 
-  mkPolicy =
-    {
-      flakeOutPath,
-      candidates ? [ ],
-      extraRestricted ? [ ],
-      extraExcluded ? [ ],
-      bundles ? [ ],
-      extraPrivateBuilds ? [ ],
-    }:
-    core.lib.cache.mkPolicy {
-      inherit
-        lib
-        flakeOutPath
-        candidates
-        extraRestricted
-        extraExcluded
-        bundles
-        extraPrivateBuilds
-        ;
-    };
+  mkPolicy = args: core.lib.cache.mkPolicy ({ inherit lib; } // args);
 in
 {
   inherit

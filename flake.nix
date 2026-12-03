@@ -249,6 +249,7 @@
                 ./flake.lock
                 ./scripts/publish.py
                 ./tests/check_publish.py
+                ./tests/test_publish.py
               ];
             };
           in
@@ -267,6 +268,7 @@
               export XDG_CACHE_HOME="$TMPDIR/cache"
               export XDG_RUNTIME_DIR="$TMPDIR/run"
               mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+              (cd ${publishTestSrc} && ${pkgs.python3}/bin/python3 -sE -B -m unittest discover -s tests -v)
               ${pkgs.python3}/bin/python3 -sE ${publishTestSrc}/tests/check_publish.py \
                 --publish-bin ${publishAppPkg}/bin/publish-devcontainers
               touch "$out"
