@@ -274,6 +274,7 @@ def stream_and_merge_layers(
     vfs: dict[tuple[str, ...], VfsNode] = {}
     seen_store_roots: set[str] = set()
     found_sqlite = False
+    nix_conf: str | None = None
     top_idx = len(layers) - 1
 
     for idx, layer in enumerate(layers):
@@ -393,6 +394,10 @@ def stream_and_merge_layers(
                                 assert extracted is not None
                                 sqlite_dest.write_bytes(extracted.read())
                                 found_sqlite = True
+                            elif is_top and parts == ("etc", "nix", "nix.conf"):
+                                extracted = archive.extractfile(member)
+                                assert extracted is not None
+                                nix_conf = extracted.read().decode("utf-8")
 
                 while uncompressed_reader.read(65536):
                     pass
@@ -417,6 +422,14 @@ def stream_and_merge_layers(
             seen_store_roots |= layer_store_roots
 
     assert found_sqlite, "Missing /nix/var/nix/db/db.sqlite in merged OCI image"
+    assert nix_conf is not None, "Missing /etc/nix/nix.conf in top layer"
+    settings = {}
+    for line in nix_conf.splitlines():
+        key, separator, value = line.partition("#")[0].partition("=")
+        if separator:
+            settings[key.strip()] = value.strip()
+    assert settings.get("sandbox") == "false", settings
+    assert settings.get("require-sigs") == "true", settings
     return vfs, seen_store_roots
 
 

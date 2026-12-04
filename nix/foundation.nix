@@ -399,7 +399,15 @@ let
     }
   ];
 
-  nixDaemonConf = cache.public.daemonConf;
+  nixDaemonConf = ''
+    experimental-features = nix-command flakes
+    sandbox = false
+    require-sigs = true
+    trusted-users = root vscode
+    substituters = ${lib.concatStringsSep " " cache.public.settings.substituters}
+    trusted-public-keys = ${lib.concatStringsSep " " cache.public.settings.trusted-public-keys}
+    !include /home/vscode/.local/state/devcontainer/nix-local-cache.conf
+  '';
 in
 {
   inherit

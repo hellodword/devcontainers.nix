@@ -647,6 +647,5 @@ def refresh_local_cache(
     if active_hook is not None:
         lines.append(f"post-build-hook = {active_hook}")
     lines.append("fallback = true")
-    lines.append("connect-timeout = 3")
     _atomic_write_text(conf_path, "\n".join(lines) + "\n")
     return True

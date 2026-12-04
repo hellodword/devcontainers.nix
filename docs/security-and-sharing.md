@@ -4,7 +4,7 @@
 
 `devcontainers.nix` targets high-autonomy coding workflows where processes inside the container compile arbitrary project code, execute build scripts, install user-scoped packages, and run tests:
 
-1. **Container interior is untrusted**: Standard unprivileged Docker containers run without nested user or mount namespaces. Coding-agent internal sandboxes and Nix build sandboxes (`sandbox-fallback = true`) do not isolate processes from other processes running as `vscode` (`1000:1000`) inside the same container.
+1. **The container interior is untrusted.** Standard unprivileged Docker containers run without nested user or mount namespaces. The image sets `sandbox = false`, so Nix builds run directly in the container with the same `vscode` permissions (`1000:1000`) as coding agents.
 2. **Shared writable mounts merge inter-container trust**: Mounting the same writable host directory into multiple containers places those containers in a shared trust domain for that resource.
 3. **The host OS is the hard security boundary**: Compromised processes inside a container must not read unauthorized host files, invoke host control planes, or achieve **boomerang execution**—writing files into a mounted directory that a host process later parses, sources, or executes.
 
@@ -62,6 +62,8 @@ The identical JSON document (`{ "mounts": [ ... ] }`) is exposed across three su
 All target directories and their `/home/vscode/...` intermediate parent directories are pre-created in the image as `1000:1000`, preventing Docker from initializing missing parent paths as `root:root` when mounting individual cache subdirectories.
 
 ### Shared Cache Pools and Concurrency Boundaries
+
+Nix verifies signatures for public caches and the `oranc` proxy (`require-sigs = true`). It explicitly trusts the mounted Nix cache and the optional host store exporter (`trusted=1`). With `fallback = true` in the runtime cache configuration, a failed substitute download can trigger a local build as `vscode`.
 
 Each entry in `data/cache-layout.json` maps `~/.local/state/devcontainers/cache/<id>` on the host to `target` inside the container:
 

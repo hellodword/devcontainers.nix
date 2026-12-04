@@ -93,6 +93,10 @@ def test_discovery_and_probes(work_dir: Path) -> None:
         "XDG_STATE_HOME": str(state_home),
     }
 
+    def assert_cache_config(*expected_lines: str) -> None:
+        lines = conf_file.read_text(encoding="utf-8").splitlines()
+        assert lines == list(expected_lines), lines
+
     # 1. Unmounted cache dir and no explicit host endpoints -> no config file written.
     unmounted_cache = work_dir / "unmounted-nix-cache"
     unmounted_cache.mkdir(parents=True)
@@ -106,6 +110,8 @@ def test_discovery_and_probes(work_dir: Path) -> None:
 
     # 2. Writable mounted shared cache initializes structure, sweeps stale .tmp, and wires hook.
     rw_cache = work_dir / "rw-nix-cache"
+    shared_uri = f"file://{rw_cache}?trusted=1&priority=10"
+    hook_line = f"post-build-hook = {hook_path}"
     (rw_cache / ".staging").mkdir(parents=True)
     stale_tmp = rw_cache / ".staging" / "nar-deadbeef.tmp"
     stale_tmp.write_bytes(b"partial")
@@ -123,11 +129,9 @@ def test_discovery_and_probes(work_dir: Path) -> None:
     for sub in state.SHARED_CACHE_SUBDIRS:
         assert (rw_cache / sub).is_dir(), sub
     assert not stale_tmp.exists(), "Expected stale .staging/*.tmp to be swept"
-    conf_text = conf_file.read_text(encoding="utf-8")
-    assert (
-        f"extra-substituters = file://{rw_cache}?trusted=1&priority=10" in conf_text
-    ), conf_text
-    assert f"post-build-hook = {hook_path}" in conf_text, conf_text
+    assert_cache_config(
+        f"extra-substituters = {shared_uri}", hook_line, "fallback = true"
+    )
 
     assert state.refresh_local_cache(
         base_env,
@@ -136,10 +140,7 @@ def test_discovery_and_probes(work_dir: Path) -> None:
         has_external_net=False,
         shared_cache_dir=rw_cache,
     )
-    isolated_conf = conf_file.read_text(encoding="utf-8")
-    assert isolated_conf.startswith(
-        f"substituters = file://{rw_cache}?trusted=1&priority=10\n"
-    ), isolated_conf
+    assert_cache_config(f"substituters = {shared_uri}", hook_line, "fallback = true")
 
     # 3. Read-only mount: incomplete directory is skipped; initialized directory enables read-only substituter without hook.
     ro_incomplete = work_dir / "ro-incomplete"
@@ -162,11 +163,10 @@ def test_discovery_and_probes(work_dir: Path) -> None:
             base_env,
             mounts={rw_cache},
             post_build_hook=hook_path,
+            has_external_net=True,
             shared_cache_dir=rw_cache,
         )
-        ro_conf = conf_file.read_text(encoding="utf-8")
-        assert f"file://{rw_cache}?trusted=1&priority=10" in ro_conf, ro_conf
-        assert "post-build-hook" not in ro_conf, ro_conf
+        assert_cache_config(f"extra-substituters = {shared_uri}", "fallback = true")
     finally:
         os.chmod(rw_cache, 0o755)
 
@@ -206,12 +206,11 @@ def test_discovery_and_probes(work_dir: Path) -> None:
             post_build_hook=hook_path,
             shared_cache_dir=unmounted_cache,
         )
-        oranc_only_conf = conf_file.read_text(encoding="utf-8")
-        assert "trusted=1" not in oranc_only_conf, oranc_only_conf
-        assert (
-            f"http://{oranc_addr}/ghcr.io/hellodword/nixos-config-cache"
-            in oranc_only_conf
-        ), oranc_only_conf
+        oranc_uris = (
+            f"http://{oranc_addr}/ghcr.io/hellodword/nixos-config-cache "
+            f"http://{oranc_addr}/ghcr.io/hellodword/devcontainers-nix-cache"
+        )
+        assert_cache_config(f"extra-substituters = {oranc_uris}", "fallback = true")
 
         env_both = {
             **base_env,
@@ -224,14 +223,11 @@ def test_discovery_and_probes(work_dir: Path) -> None:
             post_build_hook=hook_path,
             shared_cache_dir=rw_cache,
         )
-        combined = conf_file.read_text(encoding="utf-8")
-        expected_order = (
-            f"extra-substituters = file://{rw_cache}?trusted=1&priority=10 "
-            f"http://{valid_addr}?trusted=1&priority=20 "
-            f"http://{oranc_addr}/ghcr.io/hellodword/nixos-config-cache "
-            f"http://{oranc_addr}/ghcr.io/hellodword/devcontainers-nix-cache"
+        assert_cache_config(
+            f"extra-substituters = {shared_uri} http://{valid_addr}?trusted=1&priority=20 {oranc_uris}",
+            hook_line,
+            "fallback = true",
         )
-        assert expected_order in combined, combined
     finally:
         fake_srv.shutdown()
         valid_srv.shutdown()

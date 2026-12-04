@@ -40,7 +40,7 @@ Set `DEVCONTAINER_GUI_ENV=0` to disable automatic GUI environment export, or `DE
 
 ## Four-Tier Nix Cache Architecture
 
-`/etc/nix/nix.conf` configures single-user Nix with signature verification (`require-sigs = true`), sandbox fallback (`sandbox = true`, `sandbox-fallback = true`), public substituters (`cache.nixos.org`, `nix-community.cachix.org`, `cache.numtide.com`), and the two project signing public keys:
+`/etc/nix/nix.conf` sets `sandbox = false` for single-user builds and `require-sigs = true` for signature verification. It configures the public substituters (`cache.nixos.org`, `nix-community.cachix.org`, `cache.numtide.com`) and trusts their signing keys along with these two project keys.
 
 - `nixos-config-1:NfExPInFgDi/deX689T1M10hEORDGSZYRUapJMRbWM8=` (`ghcr.io/hellodword/nixos-config-cache`)
 - `devcontainers-nix-1:Ypa0RlvJA7bRD/K3rdZLyiNMSt4AEgxACAUIrJZ5KD4=` (`ghcr.io/hellodword/devcontainers-nix-cache`)
@@ -61,7 +61,9 @@ At container startup (`devcontainer-entrypoint`) and on `postStart` (`devcontain
    - Enabled when `DEVCONTAINER_HOST_STORE_CACHE_ADDR` is explicitly provided; performs a concurrent `100ms` HTTP `GET /nix-cache-info` check and activates the substituter (`trusted=1&priority=20`) only when the endpoint returns HTTP `200` with `StoreDir: /nix/store`.
    - Streams store paths already present on the host over the container bridge into the container's ephemeral `upperdir` (reclaimed automatically when `--rm` containers exit) while keeping the host store strictly read-only and avoiding VFS mount shadowing or live host SQLite `immutable=1` lock conflicts.
 4. **Tier 4 — Host `oranc` OCI cache proxy & public signed caches**:
-   - Enabled when `DEVCONTAINER_LOCAL_CACHE_ADDR` is explicitly provided; probes the endpoint within the same `100ms` budget and appends `http://<addr>/ghcr.io/hellodword/{nixos-config-cache,devcontainers-nix-cache}` (`require-sigs = true`, `fallback = true`, `connect-timeout = 3`).
+   - When `DEVCONTAINER_LOCAL_CACHE_ADDR` is set and the TCP probe connects within `100ms`, the runtime appends `http://<addr>/ghcr.io/hellodword/{nixos-config-cache,devcontainers-nix-cache}`.
+
+The generated `nix-local-cache.conf` sets `fallback = true` so Nix can build from source if fetching a substitute fails. Cache transfers use Nix's default 15-second connection timeout and up to five attempts per transfer.
 
 When `/var/cache/devcontainer-nix` is not mounted and neither host endpoint variable is passed, `nix-local-cache.conf` is absent so Nix uses the public signed substituters with zero network probe overhead.
 
