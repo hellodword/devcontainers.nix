@@ -703,6 +703,7 @@ let
         nativeBuildInputs = [
           pkgs.jq
           pkgs.nix
+          pkgs.python3
           pkgs.sqlite
         ];
       }
@@ -712,6 +713,40 @@ let
           | NIX_REMOTE="local?root=$PWD" nix-store --load-db -j 1
 
         sqlite3 "$PWD/nix/var/nix/db/db.sqlite" 'UPDATE ValidPaths SET registrationTime = 0'
+        python3 - "$PWD/nix/var/nix/db/db.sqlite" <<'PY'
+        import hashlib
+        import re
+        import sqlite3
+        import sys
+
+        def nix32(digest):
+            alphabet = "0123456789abcdfghijklmnpqrsvwxyz"
+            value = int.from_bytes(digest, "little")
+            return "".join(
+                alphabet[(value >> shift) & 31]
+                for shift in reversed(range(0, len(digest) * 8, 5))
+            )
+
+        with sqlite3.connect(sys.argv[1]) as db:
+            rows = db.execute("""
+                SELECT v.id, v.path, v.hash FROM ValidPaths v
+                WHERE NOT EXISTS (SELECT 1 FROM Refs r WHERE r.referrer = v.id)
+            """).fetchall()
+            for path_id, path, nar_hash in rows:
+                store_path = re.fullmatch(r"/nix/store/([0-9a-z]{32})-([^/]+)", path)
+                nar = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", nar_hash)
+                if not (store_path and nar):
+                    continue
+                store_hash, name = store_path.groups()
+                hex_hash = nar[1].lower()
+                fingerprint = f"source:sha256:{hex_hash}:/nix/store:{name}"
+                folded = bytearray(20)
+                for i, byte in enumerate(hashlib.sha256(fingerprint.encode()).digest()):
+                    folded[i % 20] ^= byte
+                if nix32(folded) == store_hash:
+                    ca = f"fixed:r:sha256:{nix32(bytes.fromhex(hex_hash))}"
+                    db.execute("UPDATE ValidPaths SET ca = ? WHERE id = ?", (ca, path_id))
+        PY
         sqlite3 "$PWD/nix/var/nix/db/db.sqlite" '.dump' > db.dump
         mkdir -p "$out/nix/var/nix/db"
         sqlite3 "$out/nix/var/nix/db/db.sqlite" '.read db.dump'

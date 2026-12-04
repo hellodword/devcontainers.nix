@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
 import tarfile
 import tempfile
@@ -419,16 +420,49 @@ def stream_and_merge_layers(
     return vfs, seen_store_roots
 
 
+def nix32(digest: bytes | bytearray) -> str:
+    alphabet = "0123456789abcdfghijklmnpqrsvwxyz"
+    value = int.from_bytes(digest, "little")
+    return "".join(
+        alphabet[(value >> shift) & 31]
+        for shift in reversed(range(0, len(digest) * 8, 5))
+    )
+
+
 def verify_nix_db_and_gcroots(
     sqlite_path: Path,
     vfs: dict[tuple[str, ...], VfsNode],
     seen_store_roots: set[str],
-) -> None:
+) -> int:
     uri = f"file:{sqlite_path}?mode=ro&immutable=1"
     with sqlite3.connect(uri, uri=True) as conn:
         valid_paths = {
             str(row[0]) for row in conn.execute("SELECT path FROM ValidPaths")
         }
+        ca_source_paths = 0
+        rows = conn.execute("""
+            SELECT v.path, v.hash, v.ca FROM ValidPaths v
+            WHERE NOT EXISTS (SELECT 1 FROM Refs r WHERE r.referrer = v.id)
+        """)
+        for path, nar_hash, ca in rows:
+            name = Path(path).name.partition("-")[2]
+            if not name or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", nar_hash):
+                continue
+            nar_digest = bytes.fromhex(nar_hash.removeprefix("sha256:"))
+            fingerprint = f"source:sha256:{nar_digest.hex()}:/nix/store:{name}"
+            digest = hashlib.sha256(fingerprint.encode()).digest()
+            folded = bytearray(digest[:20])
+            for i, byte in enumerate(digest[20:]):
+                folded[i] ^= byte
+            if path != f"/nix/store/{nix32(folded)}-{name}":
+                continue
+
+            expected_ca = f"fixed:r:sha256:{nix32(nar_digest)}"
+            assert ca == expected_ca, (
+                f"{path}: expected ValidPaths.ca {expected_ca!r}, got {ca!r}"
+            )
+            ca_source_paths += 1
+        assert ca_source_paths > 0, "Expected a content-addressed source in ValidPaths"
 
     gcroot_prefix = ("nix", "var", "nix", "gcroots", "docker")
     gcroot_targets: set[str] = set()
@@ -455,6 +489,7 @@ def verify_nix_db_and_gcroots(
         f"gcroots/docker mismatch against store layers: missing={sorted(missing_gcroots)[:10]}, "
         f"extra={sorted(extra_gcroots)[:10]}"
     )
+    return ca_source_paths
 
 
 def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
@@ -547,7 +582,7 @@ def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
         vfs, seen_store_roots = stream_and_merge_layers(
             oci_dir, layers, diff_ids, sqlite_path
         )
-        verify_nix_db_and_gcroots(sqlite_path, vfs, seen_store_roots)
+        ca_source_paths = verify_nix_db_and_gcroots(sqlite_path, vfs, seen_store_roots)
 
     assert resolve_vfs(vfs, "/usr/sbin/ldconfig", follow_final=False) is None
     assert resolve_vfs(vfs, "/sbin/ldconfig", follow_final=False) is None
@@ -632,6 +667,7 @@ def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
         "latestDigest": desc["digest"],
         "layers": len(layers),
         "storePaths": len(seen_store_roots),
+        "caSourcePaths": ca_source_paths,
         "cachePools": len(mounts),
         "usrBinCount": len(cmds),
     }
