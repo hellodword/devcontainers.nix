@@ -72,6 +72,8 @@ REQUIRED_COMMANDS = {
     "node",
     "npm",
     "opencode",
+    "paseo",
+    "pi",
     "pnpm",
     "prettier",
     "protoc",
