@@ -42,6 +42,7 @@ ALLOWED_TOP_LAYER_ROOTS = {
 }
 
 REQUIRED_COMMANDS = {
+    "adb",
     "agy",
     "bash",
     "buf",
@@ -64,6 +65,7 @@ REQUIRED_COMMANDS = {
     "go",
     "gopls",
     "gpg",
+    "idevice_id",
     "jq",
     "just",
     "ninja",

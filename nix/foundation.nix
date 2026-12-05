@@ -72,6 +72,8 @@ let
 
   cliContainerPackages = with pkgs; [
     just
+    android-tools
+    libimobiledevice
     docker-client
     docker-buildx
     docker-compose
