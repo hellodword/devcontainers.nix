@@ -60,9 +60,12 @@
           nix-index-database.overlays.nix-index
         ];
       };
-      inherit (pkgs) lib;
+      inherit (nixpkgs) lib;
       cacheLayout = builtins.fromJSON (builtins.readFile ./data/cache-layout.json);
       cache = import ./nix/cache.nix { inherit core lib; };
+      ci = import ./nix/ci.nix {
+        inherit self inputs system;
+      };
       images = import ./nix/images.nix {
         inherit
           self
@@ -128,29 +131,45 @@
         '';
       };
 
-      cacheScopesFile = pkgs.writeText "devcontainers-cache-config.nix" ''
-        {
-          local.text = ${builtins.toJSON cache.local.text};
-          public.text = ${builtins.toJSON cache.public.text};
-          ci.text = ${builtins.toJSON cache.ci.text};
-        }
-      '';
-
-      nixCacheAppPkg = mkClosedShellApp {
-        name = "devcontainers-nix-cache";
-        runtimeInputs = [
-          pkgs.bash
-          pkgs.coreutils
-          pkgs.gnugrep
-          pkgs.nix
-        ];
-        text = ''
-          exec ${pkgs.bash}/bin/bash ${core.lib.cache.nixCacheScript} \
-            --config-file ${cacheScopesFile} \
-            --fragment-name "devcontainers-nix-cache.conf" \
-            "$@"
-        '';
-      };
+      nixCacheAppPkg =
+        let
+          cacheConfigJson = pkgs.writeText "devcontainers-nix-cache-config.json" (
+            builtins.toJSON ci.cacheConfig
+          );
+          cacheConfigFile = pkgs.writeText "devcontainers-nix-cache-config.nix" ''
+            builtins.fromJSON (builtins.readFile ${cacheConfigJson})
+          '';
+        in
+        mkClosedShellApp {
+          name = "devcontainers-nix-cache";
+          runtimeInputs = [
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.git
+            pkgs.gnugrep
+            pkgs.nix
+          ];
+          text = ''
+            use_baked_config=true
+            for arg in "$@"; do
+              case "$arg" in
+                --project-dir | --project-dir=* | --config-file | --config-file=*)
+                  use_baked_config=false
+                  break
+                  ;;
+              esac
+            done
+            if [[ "$use_baked_config" == true ]]; then
+              exec ${pkgs.bash}/bin/bash ${core.lib.cache.nixCacheScript} \
+                --config-file ${cacheConfigFile} \
+                --fragment-name "devcontainers-nix-cache.conf" \
+                "$@"
+            fi
+            exec ${pkgs.bash}/bin/bash ${core.lib.cache.nixCacheScript} \
+              --fragment-name "devcontainers-nix-cache.conf" \
+              "$@"
+          '';
+        };
 
       verifyAppPkg = mkClosedShellApp {
         name = "verify-devcontainers";
@@ -158,11 +177,114 @@
           core.packages.${system}.ci-tools
           pkgs.coreutils
           pkgs.git
+          pkgs.jq
           pkgs.nix
-          pkgs.python3
         ];
         text = ''
-          exec ${pkgs.python3}/bin/python3 -I ${./tests/verify.py} "$@"
+          for arg in "$@"; do
+            case "$arg" in
+              -h | --help)
+                exec ${core.packages.${system}.ci-tools}/bin/nix-ci verify "$@"
+                ;;
+            esac
+          done
+
+          project_dir=""
+          has_project_dir=false
+          state_dir=""
+          has_state_dir=false
+          idx=0
+          args=("$@")
+          while ((idx < ''${#args[@]})); do
+            case "''${args[idx]}" in
+              --project-dir)
+                has_project_dir=true
+                if ((idx + 1 >= ''${#args[@]})); then
+                  exec ${core.packages.${system}.ci-tools}/bin/nix-ci verify "$@"
+                fi
+                project_dir="''${args[idx + 1]}"
+                idx=$((idx + 2))
+                ;;
+              --project-dir=*)
+                has_project_dir=true
+                project_dir="''${args[idx]#--project-dir=}"
+                idx=$((idx + 1))
+                ;;
+              --state)
+                has_state_dir=true
+                if ((idx + 1 >= ''${#args[@]})); then
+                  exec ${core.packages.${system}.ci-tools}/bin/nix-ci verify "$@"
+                fi
+                state_dir="''${args[idx + 1]}"
+                idx=$((idx + 2))
+                ;;
+              --state=*)
+                has_state_dir=true
+                state_dir="''${args[idx]#--state=}"
+                idx=$((idx + 1))
+                ;;
+              *)
+                idx=$((idx + 1))
+                ;;
+            esac
+          done
+
+          if [[ "$has_project_dir" == false ]]; then
+            if ! project_dir="$(git rev-parse --show-toplevel 2>/dev/null)" || [[ -z "$project_dir" ]]; then
+              echo "error: must run inside a devcontainers.nix Git checkout or pass --project-dir <git-checkout>" >&2
+              exit 2
+            fi
+          fi
+
+          project_dir="$(realpath -m -- "$project_dir")"
+          if [[ ! -f "$project_dir/flake.nix" || ! -f "$project_dir/data/cache-layout.json" ]]; then
+            echo "error: $project_dir is not a devcontainers.nix repository root" >&2
+            exit 2
+          fi
+          if [[ ! -e "$project_dir/.git" ]]; then
+            echo "error: $project_dir lacks .git metadata; pass --project-dir <git-checkout>" >&2
+            exit 2
+          fi
+
+          temp_state=""
+          cleanup() {
+            if [[ -n "$temp_state" ]]; then
+              rm -rf -- "$temp_state"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [[ "$has_state_dir" == false ]]; then
+            temp_state="$(mktemp -d "''${TMPDIR:-/tmp}/devcontainers-verify-XXXXXX")"
+            state_dir="$temp_state"
+          fi
+
+          verify_cmd=(${core.packages.${system}.ci-tools}/bin/nix-ci verify)
+          if [[ "$has_state_dir" == false ]]; then
+            verify_cmd+=(--state "$state_dir")
+          fi
+          if [[ "$has_project_dir" == false ]]; then
+            verify_cmd+=(--project-dir "$project_dir")
+          fi
+          verify_cmd+=("$@")
+          "''${verify_cmd[@]}"
+
+          if [[ -z "$(git -C "$project_dir" status --porcelain)" && -f "$state_dir/jobs/oci/index.json" ]]; then
+            head_sha="$(git -C "$project_dir" rev-parse HEAD)"
+            oci_dir="$state_dir/jobs/oci"
+            manifest_hex="$(jq -er '.manifests[] | select(.annotations["org.opencontainers.image.ref.name"] == "latest") | .digest | sub("^sha256:"; "")' "$oci_dir/index.json")"
+            config_hex="$(jq -er '.config.digest | sub("^sha256:"; "")' "$oci_dir/blobs/sha256/$manifest_hex")"
+            image_rev="$(jq -er '.config.Labels["org.opencontainers.image.revision"]' "$oci_dir/blobs/sha256/$config_hex")"
+            image_dirty="$(jq -er '.config.Labels["devcontainers.nix.dirty"]' "$oci_dir/blobs/sha256/$config_hex")"
+            if [[ "$image_rev" != "$head_sha" ]]; then
+              echo "error: clean checkout OCI revision label '$image_rev' != HEAD '$head_sha'" >&2
+              exit 1
+            fi
+            if [[ "$image_dirty" != "false" ]]; then
+              echo "error: clean checkout OCI image marked dirty ('$image_dirty')" >&2
+              exit 1
+            fi
+          fi
         '';
       };
     in
@@ -209,6 +331,34 @@
             cacheLayout
             ;
         };
+        toolchains =
+          let
+            toolchainsTestSrc = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./data/cache-layout.json
+                ./tests/check_toolchains.py
+              ];
+            };
+          in
+          pkgs.runCommand "devcontainers-toolchains"
+            {
+              nativeBuildInputs = [ pkgs.python3 ];
+            }
+            ''
+              export HOME="$TMPDIR/home"
+              export XDG_CONFIG_HOME="$TMPDIR/config"
+              export XDG_CACHE_HOME="$TMPDIR/cache"
+              mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+              ${pkgs.python3}/bin/python3 -sE ${toolchainsTestSrc}/tests/check_toolchains.py \
+                --usr-root ${images.usrRoot} \
+                --filesystem-root ${images.filesystemRoot} \
+                --oci-dir ${images.oci} \
+                --cache-layout ${toolchainsTestSrc}/data/cache-layout.json \
+                --server-roots-json ${lib.escapeShellArg (builtins.toJSON images.editor.serverRoots)} \
+                --extension-store-paths-json ${lib.escapeShellArg (builtins.toJSON images.editor.extensionStorePaths)}
+              touch "$out"
+            '';
         runtime-cache =
           let
             tiniClosure = pkgs.closureInfo { rootPaths = [ pkgs.tini ]; };
@@ -315,13 +465,16 @@
         ];
       };
 
-      lib.${system} = {
-        inherit
-          cache
-          images
-          pkgs
-          publishAppPkg
-          ;
+      lib = builtins.seq ci.schemaVersion {
+        inherit ci;
+        ${system} = {
+          inherit
+            cache
+            images
+            pkgs
+            publishAppPkg
+            ;
+        };
       };
     };
 }

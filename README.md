@@ -52,10 +52,12 @@ jq . data/cache-layout.json
 docker image inspect --format '{{ index .Config.Labels "devcontainers.nix.cache-layout" }}' ghcr.io/hellodword/devcontainers-dev:latest | jq .
 ```
 
-Run the full repository verification suite (formatting, static checks, OCI layout invariants, container runtime & `gVisor` workflows, offline VS Code + Sway Wayland session, and digest-preserving release tests):
+Run the repository verification suite via single-track `nix-ci verify` (formatting, static checks, fast toolchain/metadata/extension invariants, OCI layout invariants, digest-preserving release tests, container runtime & `gVisor` workflows, and offline VS Code + Sway Wayland session):
 
 ```bash
 nix run .#verify
+# Run fast non-VM checks, toolchain invariants, and OCI layout verification without KVM:
+nix run .#verify -- --skip-vms
 # Validate against a local unpushed core infra checkout without modifying flake.lock:
 nix run .#verify -- --override-input core "git+file:///workspaces/nixos-config?dir=infra"
 ```

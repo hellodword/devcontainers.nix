@@ -863,14 +863,20 @@ let
         skopeo --tmpdir "$tmpdir" --insecure-policy copy \
           --dest-compress-format zstd \
           nix:${image} "oci:$out:latest"
-        python3 ${../tests/check_oci_layout.py} "$out" --cache-layout ${../data/cache-layout.json}
+        python3 ${../tests/check_oci_layout.py} "$out" \
+          --cache-layout ${../data/cache-layout.json} \
+          --expected-revision ${lib.escapeShellArg revision} \
+          --expected-dirty ${if dirty then "true" else "false"}
       '';
 in
 {
   inherit
     image
     oci
+    usrRoot
+    filesystemRoot
     revision
+    dirty
     runtime
     foundation
     agents

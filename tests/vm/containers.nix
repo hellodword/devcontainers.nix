@@ -1,4 +1,4 @@
-# Workflow 1: Container runtime contract, metadata & cache-layout parity, 100ms cache probes,
+# Workflow 1: Container runtime contract, concurrent lifecycle & nested cache mounts, 100ms cache probes,
 # thin UID/GID derivation, offline devpkg, single-user Nix build + GC survival, and gVisor.
 {
   pkgs,
@@ -9,8 +9,6 @@
 let
   goPkg = pkgs.go_latest or pkgs.go;
   nodePkg = pkgs.nodejs;
-  cacheLayout = builtins.fromJSON (builtins.readFile ../../data/cache-layout.json);
-  expectedMountCount = builtins.length cacheLayout.mounts;
   expectedExtCount = builtins.length images.editor.extensionStorePaths;
   expectedRevision = images.revision;
   expectedStorePaths = builtins.toJSON {
@@ -120,7 +118,6 @@ core.lib.testing.mkTest pkgs (_: {
     OCI_DIR = ${builtins.toJSON "${images.oci}"}
     LOAD_IMAGE_SH = ${builtins.toJSON "${../../scripts/load-image.sh}"}
     CONCURRENT_LIFECYCLE_PY = ${builtins.toJSON "${concurrentLifecyclePy}"}
-    EXPECTED_MOUNT_COUNT = ${toString expectedMountCount}
     EXPECTED_REVISION = ${builtins.toJSON expectedRevision}
     EXPECTED_PATHS = json.loads(${builtins.toJSON expectedStorePaths})
     IMAGE_REF = "ghcr.io/hellodword/devcontainers-dev:latest"
@@ -294,23 +291,7 @@ core.lib.testing.mkTest pkgs (_: {
           assert elapsed < 2.0, f"docker stop took {elapsed:.2f}s (expected < 2.0s via tini)"
           assert exit_code in (0, 143), f"Unexpected exit code after SIGTERM: {exit_code}"
 
-      with subtest("2. Verify metadata labels, cache-layout contract, toolchains, and nested cache mount ownership"):
-          latest_meta = machine.succeed(
-              as_desktop(
-                  f"docker image inspect {IMAGE_REF} | jq -r '.[0].Config.Labels[\"devcontainer.metadata\"] // empty'"
-              )
-          ).strip()
-          assert latest_meta != "", "Expected devcontainer.metadata label"
-
-          label_layout_raw = machine.succeed(
-              as_desktop(
-                  f"docker image inspect {IMAGE_REF} | jq -r '.[0].Config.Labels[\"devcontainers.nix.cache-layout\"] // empty'"
-              )
-          ).strip()
-          assert label_layout_raw != "", "Expected devcontainers.nix.cache-layout label"
-          label_layout = json.loads(label_layout_raw)
-          assert len(label_layout.get("mounts") or []) == EXPECTED_MOUNT_COUNT, label_layout
-
+      with subtest("2. Verify container revision label, concurrent lifecycle projection, and nested cache mount ownership"):
           machine.succeed(as_desktop(f"docker run -d --name check-latest {IMAGE_REF} sleep infinity"), timeout=30)
           try:
               base_container_rev = machine.succeed(
@@ -322,43 +303,6 @@ core.lib.testing.mkTest pkgs (_: {
                   f"Expected base container revision {EXPECTED_REVISION!r}, got {base_container_rev!r}"
               )
 
-              machine.succeed(
-                  as_desktop(
-                      "docker exec check-latest bash -euo pipefail -c "
-                      + q(
-                          "gcc --version >/dev/null && "
-                          "ccache --version >/dev/null && "
-                          "cmake --version >/dev/null && "
-                          "ninja --version >/dev/null && "
-                          "go version >/dev/null && "
-                          "gopls version >/dev/null && "
-                          "rustc --version | grep -Fiq nightly && "
-                          "cargo --version >/dev/null && "
-                          "rust-analyzer --version >/dev/null && "
-                          "python3 --version >/dev/null && "
-                          "uv --version >/dev/null && "
-                          "ruff --version >/dev/null && "
-                          "node --version >/dev/null && "
-                          "npm --version >/dev/null && "
-                          "pnpm --version >/dev/null && "
-                          "eslint --version >/dev/null && "
-                          "nixd --version >/dev/null && "
-                          "nixfmt --version >/dev/null && "
-                          "shellcheck --version >/dev/null && "
-                          "shfmt --version >/dev/null && "
-                          "taplo --version >/dev/null && "
-                          "protoc --version >/dev/null && "
-                          "buf --version >/dev/null && "
-                          "command -v wayland-info >/dev/null && "
-                          "codex --version >/dev/null && "
-                          "opencode --version >/dev/null && "
-                          "paseo --version >/dev/null && "
-                          "pi --version >/dev/null && "
-                          "agy --version >/dev/null"
-                      )
-                  ),
-                  timeout=120,
-              )
               machine.succeed(
                   as_desktop(
                       f"docker cp {q(CONCURRENT_LIFECYCLE_PY)} check-latest:/tmp/check-concurrent-lifecycle.py && "

@@ -7,8 +7,7 @@
   cacheLayout,
 }:
 let
-  ciManifest = import ./ci.nix { flake = self; };
-  excludedSet = ciManifest.cache.excludedPaths;
+  excludedSet = self.lib.ci.scopes.default.cache.excludedPaths;
   expectedExcluded =
     (map toString images.agents.restrictedPackages)
     ++ (map toString images.editor.restrictedPackages)

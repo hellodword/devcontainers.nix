@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "17 21 * * *"
   workflow_dispatch:
+    inputs:
+      lane:
+        description: Update lane to execute
+        type: choice
+        options: [all, tools, base]
+        default: all
 
 permissions:
   contents: read
@@ -13,50 +19,67 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  update:
-    if: github.ref == 'refs/heads/master'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 330
+  tools:
+    if: github.ref == 'refs/heads/master' && (inputs.lane == '' || inputs.lane == 'all' || inputs.lane == 'tools')
     permissions:
       contents: write
       pull-requests: write
       packages: write
-    steps:
-      - name: Check out core infra repository
-        uses: actions/checkout@v7
-        with:
-          repository: hellodword/nixos-config
-          ref: master
-          path: core
-          sparse-checkout: infra
-          persist-credentials: false
+    # Referencing hellodword/nixos-config's protected default-branch reusable workflow is
+    # explicitly authorized by the repository owner; container build, cache, and CI tools
+    # (nix-ci and oranc) resolve strictly from this repository's locked flake.lock.
+    uses: hellodword/nixos-config/.github/workflows/reusable-update.yml@master
+    with:
+      lane: tools
+      artifact-prefix: diagnostics-update-tools
+      preflight: |
+        /ci/jobs/publish-cli/bin/publish-devcontainers \
+          --registry ghcr.io \
+          --login-env \
+          --preflight-only
+      release: |
+        /ci/jobs/publish-cli/bin/publish-devcontainers \
+          --oci-dir /ci/jobs/oci \
+          --login-env \
+          --registry ghcr.io \
+          --repository hellodword/devcontainers-dev \
+          --commit-sha "$NIX_CI_COMMIT_SHA" \
+          --expected-master-ref "refs/heads/${NIX_CI_DEFAULT_BRANCH:-master}" \
+          --git-remote "$NIX_CI_GIT_REMOTE" \
+          --flake-lock /workspace/flake.lock \
+          --action-sha "$NIX_CI_INFRA_SHA"
+    secrets:
+      signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
 
-      - name: Check out devcontainers.nix
-        uses: actions/checkout@v7
-        with:
-          ref: refs/heads/master
-          fetch-depth: 0
-          path: project
-          persist-credentials: false
-
-      - name: Update flake inputs, verify candidate, fast-forward master, and publish OCI tags
-        uses: ./core/infra/actions/update
-        with:
-          project-dir: project
-          signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
-          preflight: |
-            /ci/jobs/publish-cli/bin/publish-devcontainers \
-              --registry ghcr.io \
-              --login-env \
-              --preflight-only
-          release: |
-            /ci/jobs/publish-cli/bin/publish-devcontainers \
-              --oci-dir /ci/jobs/oci \
-              --login-env \
-              --registry ghcr.io \
-              --repository hellodword/devcontainers-dev \
-              --commit-sha "$NIX_CI_COMMIT_SHA" \
-              --expected-master-ref refs/heads/master \
-              --git-remote "$NIX_CI_GIT_REMOTE" \
-              --flake-lock /workspace/flake.lock \
-              --action-sha "$NIX_CI_INFRA_SHA"
+  base:
+    needs: [tools]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/master' && (inputs.lane == '' || inputs.lane == 'all' || inputs.lane == 'base') }}
+    permissions:
+      contents: write
+      pull-requests: write
+      packages: write
+    # Referencing hellodword/nixos-config's protected default-branch reusable workflow is
+    # explicitly authorized by the repository owner; container build, cache, and CI tools
+    # (nix-ci and oranc) resolve strictly from this repository's locked flake.lock.
+    uses: hellodword/nixos-config/.github/workflows/reusable-update.yml@master
+    with:
+      lane: base
+      artifact-prefix: diagnostics-update-base
+      preflight: |
+        /ci/jobs/publish-cli/bin/publish-devcontainers \
+          --registry ghcr.io \
+          --login-env \
+          --preflight-only
+      release: |
+        /ci/jobs/publish-cli/bin/publish-devcontainers \
+          --oci-dir /ci/jobs/oci \
+          --login-env \
+          --registry ghcr.io \
+          --repository hellodword/devcontainers-dev \
+          --commit-sha "$NIX_CI_COMMIT_SHA" \
+          --expected-master-ref "refs/heads/${NIX_CI_DEFAULT_BRANCH:-master}" \
+          --git-remote "$NIX_CI_GIT_REMOTE" \
+          --flake-lock /workspace/flake.lock \
+          --action-sha "$NIX_CI_INFRA_SHA"
+    secrets:
+      signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}

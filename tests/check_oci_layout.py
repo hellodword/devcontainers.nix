@@ -507,7 +507,13 @@ def verify_nix_db_and_gcroots(
     return ca_source_paths
 
 
-def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
+def check_layout(
+    oci_dir: Path,
+    cache_layout_path: Path,
+    *,
+    expected_revision: str | None = None,
+    expected_dirty: str | None = None,
+) -> dict:
     expected_cache_layout = json.loads(cache_layout_path.read_text(encoding="utf-8"))
     mounts = expected_cache_layout.get("mounts") or []
     assert isinstance(mounts, list) and len(mounts) > 0, expected_cache_layout
@@ -557,6 +563,24 @@ def check_layout(oci_dir: Path, cache_layout_path: Path) -> dict:
         "devcontainer.metadata",
     ):
         assert required_label in labels and labels[required_label] != "", required_label
+
+    if expected_revision is not None:
+        assert labels["org.opencontainers.image.revision"] == expected_revision, (
+            f"Expected org.opencontainers.image.revision={expected_revision!r}, "
+            f"got {labels['org.opencontainers.image.revision']!r}"
+        )
+    if expected_dirty is not None:
+        assert labels["devcontainers.nix.dirty"] == expected_dirty, (
+            f"Expected devcontainers.nix.dirty={expected_dirty!r}, "
+            f"got {labels['devcontainers.nix.dirty']!r}"
+        )
+        if expected_dirty == "false":
+            assert re.fullmatch(
+                r"[0-9a-f]{40}", labels["org.opencontainers.image.revision"]
+            ), (
+                f"Clean checkout OCI revision must be a 40-char lowercase hex SHA, "
+                f"got {labels['org.opencontainers.image.revision']!r}"
+            )
 
     label_cache_layout = json.loads(labels["devcontainers.nix.cache-layout"])
     assert label_cache_layout == expected_cache_layout, (
@@ -699,8 +723,24 @@ def main(argv: list[str] | None = None) -> int:
         default=REPO_ROOT / "data" / "cache-layout.json",
         help="Path to data/cache-layout.json",
     )
+    parser.add_argument(
+        "--expected-revision",
+        default=None,
+        help="Expected org.opencontainers.image.revision label value",
+    )
+    parser.add_argument(
+        "--expected-dirty",
+        choices=("true", "false"),
+        default=None,
+        help="Expected devcontainers.nix.dirty label value",
+    )
     args = parser.parse_args(argv)
-    check_layout(args.oci_dir, args.cache_layout)
+    check_layout(
+        args.oci_dir,
+        args.cache_layout,
+        expected_revision=args.expected_revision,
+        expected_dirty=args.expected_dirty,
+    )
     return 0
 
 
