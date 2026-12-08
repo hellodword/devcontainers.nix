@@ -849,6 +849,13 @@ let
           ${lib.concatMapStringsSep " " (layer: "${layer}/layers.json") allImageLayers}
       '';
 
+  rootfsClosure = pkgs.closureInfo {
+    rootPaths = [
+      usrRoot
+      filesystemRoot
+    ];
+  };
+
   oci =
     pkgs.runCommand "devcontainers-dev-oci"
       {
@@ -865,6 +872,11 @@ let
           nix:${image} "oci:$out:latest"
         python3 ${../tests/check_oci_layout.py} "$out" \
           --cache-layout ${../data/cache-layout.json} \
+          --filesystem-root ${filesystemRoot} \
+          --server-roots-json ${lib.escapeShellArg (builtins.toJSON editor.serverRoots)} \
+          --closure-store-paths ${rootfsClosure}/store-paths \
+          --copy-to-root ${usrRoot} \
+          --copy-to-root ${filesystemRoot} \
           --expected-revision ${lib.escapeShellArg revision} \
           --expected-dirty ${if dirty then "true" else "false"}
       '';
@@ -876,7 +888,6 @@ in
     usrRoot
     filesystemRoot
     revision
-    dirty
     runtime
     foundation
     agents

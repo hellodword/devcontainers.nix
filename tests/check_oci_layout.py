@@ -112,6 +112,12 @@ ISOLATED_PROJECT_ENV_KEYS = {
     "PYTHONPYCACHEPREFIX",
 }
 
+DEFAULT_SERVER_ROOTS: tuple[str, ...] = (
+    "/home/vscode/.vscode-server",
+    "/home/vscode/.vscode-server-insiders",
+    "/home/vscode/.vscode-remote",
+)
+
 
 @dataclass(frozen=True)
 class VfsNode:
@@ -272,11 +278,20 @@ def stream_and_merge_layers(
     layers: list[dict],
     diff_ids: list[str],
     sqlite_dest: Path,
-) -> tuple[dict[tuple[str, ...], VfsNode], set[str]]:
+    *,
+    server_roots: tuple[str, ...] = DEFAULT_SERVER_ROOTS,
+) -> tuple[dict[tuple[str, ...], VfsNode], set[str], dict[str, str]]:
     vfs: dict[tuple[str, ...], VfsNode] = {}
     seen_store_roots: set[str] = set()
     found_sqlite = False
     nix_conf: str | None = None
+    top_machine_settings: dict[str, str] = {}
+    settings_targets = {
+        normalize_tar_parts(
+            f"{root}/data/Machine/settings.json"
+        ): f"{root}/data/Machine/settings.json"
+        for root in server_roots
+    }
     top_idx = len(layers) - 1
 
     for idx, layer in enumerate(layers):
@@ -358,6 +373,11 @@ def stream_and_merge_layers(
                         ):
                             del vfs[parts]
 
+                        if is_top and parts in settings_targets:
+                            assert member.isfile(), (
+                                f"Expected regular file in OCI top layer for {settings_targets[parts]}, got {member.type!r}"
+                            )
+
                         mode_bits = member.mode & 0o7777
                         if member.isdir():
                             vfs[parts] = VfsNode(
@@ -400,6 +420,12 @@ def stream_and_merge_layers(
                                 extracted = archive.extractfile(member)
                                 assert extracted is not None
                                 nix_conf = extracted.read().decode("utf-8")
+                            elif is_top and parts in settings_targets:
+                                extracted = archive.extractfile(member)
+                                assert extracted is not None
+                                top_machine_settings[settings_targets[parts]] = (
+                                    extracted.read().decode("utf-8")
+                                )
 
                 while uncompressed_reader.read(65536):
                     pass
@@ -432,7 +458,7 @@ def stream_and_merge_layers(
             settings[key.strip()] = value.strip()
     assert settings.get("sandbox") == "false", settings
     assert settings.get("require-sigs") == "true", settings
-    return vfs, seen_store_roots
+    return vfs, seen_store_roots, top_machine_settings
 
 
 def nix32(digest: bytes | bytearray) -> str:
@@ -507,10 +533,24 @@ def verify_nix_db_and_gcroots(
     return ca_source_paths
 
 
+def is_traversable_by_vscode(node: VfsNode) -> bool:
+    if node.kind != "dir":
+        return False
+    if node.uid == 1000:
+        return (node.mode & 0o100) != 0
+    if node.gid == 1000:
+        return (node.mode & 0o010) != 0
+    return (node.mode & 0o001) != 0
+
+
 def check_layout(
     oci_dir: Path,
     cache_layout_path: Path,
     *,
+    filesystem_root: Path | None = None,
+    server_roots: tuple[str, ...] = DEFAULT_SERVER_ROOTS,
+    closure_store_paths: Path | None = None,
+    copy_to_roots: tuple[str, ...] = (),
     expected_revision: str | None = None,
     expected_dirty: str | None = None,
 ) -> dict:
@@ -598,7 +638,12 @@ def check_layout(
     assert meta.get("privileged") is False, meta
     assert meta.get("securityOpt") == ["label=disable"], meta
     assert meta.get("userEnvProbe") == "loginInteractiveShell", meta
-    assert "postCreateCommand" in meta and "postStartCommand" in meta, meta
+    assert meta.get("postCreateCommand") == {
+        "devcontainer-tasks": "devcontainer-task-runner run postCreate"
+    }, meta
+    assert meta.get("postStartCommand") == {
+        "devcontainer-tasks": "devcontainer-task-runner run postStart"
+    }, meta
     assert any(
         "readonly" in m and ".devcontainer" in m for m in meta.get("mounts", [])
     ), meta
@@ -616,12 +661,91 @@ def check_layout(
     for key in ISOLATED_PROJECT_ENV_KEYS:
         assert key not in env, f"Unexpected cross-project cache variable in Env: {key}"
 
+    assert len(server_roots) == 3, f"Expected 3 serverRoots, got {server_roots}"
+
     with tempfile.TemporaryDirectory(prefix="check-oci-sqlite-") as tmp_dir:
         sqlite_path = Path(tmp_dir) / "db.sqlite"
-        vfs, seen_store_roots = stream_and_merge_layers(
-            oci_dir, layers, diff_ids, sqlite_path
+        vfs, seen_store_roots, top_machine_settings = stream_and_merge_layers(
+            oci_dir,
+            layers,
+            diff_ids,
+            sqlite_path,
+            server_roots=server_roots,
         )
         ca_source_paths = verify_nix_db_and_gcroots(sqlite_path, vfs, seen_store_roots)
+
+    closure_verified = 0
+    if closure_store_paths is not None:
+        raw_closure = {
+            line.strip()
+            for line in closure_store_paths.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        assert raw_closure, f"Empty closure store-paths file: {closure_store_paths}"
+        for store_path in raw_closure:
+            assert re.fullmatch(r"/nix/store/[0-9a-z]{32}-[^/]+", store_path), (
+                f"Malformed store path in {closure_store_paths}: {store_path!r}"
+            )
+        unpacked_roots = set(copy_to_roots)
+        assert unpacked_roots <= raw_closure, (
+            f"copyToRoot paths missing from closureInfo: {sorted(unpacked_roots - raw_closure)}"
+        )
+        expected_shipped_closure = raw_closure - unpacked_roots
+        assert expected_shipped_closure, "Expected non-empty runtime /nix/store closure"
+        missing_from_layers = expected_shipped_closure - seen_store_roots
+        assert not missing_from_layers, (
+            f"Runtime closure /nix/store paths missing from OCI store layers: "
+            f"{sorted(missing_from_layers)[:10]}"
+        )
+        for store_path in expected_shipped_closure:
+            assert ("nix", "store", Path(store_path).name) in vfs, (
+                f"Runtime closure /nix/store path missing in merged VFS: {store_path}"
+            )
+        closure_verified = len(expected_shipped_closure)
+
+    expected_settings_paths = {
+        f"{root}/data/Machine/settings.json" for root in server_roots
+    }
+    missing_top_settings = sorted(expected_settings_paths - set(top_machine_settings))
+    assert not missing_top_settings, (
+        f"Missing Machine/settings.json in OCI top layer: {missing_top_settings}"
+    )
+    for settings_path in sorted(expected_settings_paths):
+        resolved_settings = resolve_vfs(vfs, settings_path, follow_final=False)
+        assert resolved_settings is not None and resolved_settings[1].kind == "file", (
+            f"Missing regular file {settings_path} in merged VFS: {resolved_settings}"
+        )
+        assert resolved_settings[1].mode == 0o444, (
+            f"Expected mode 0444 on {settings_path}, got {oct(resolved_settings[1].mode)}"
+        )
+        assert (resolved_settings[1].uid, resolved_settings[1].gid) == (0, 0), (
+            f"Expected root:root (0:0) ownership on {settings_path}, "
+            f"got {(resolved_settings[1].uid, resolved_settings[1].gid)}"
+        )
+        tar_text = top_machine_settings[settings_path]
+        settings_doc = json.loads(tar_text)
+        assert isinstance(settings_doc, dict), (
+            f"Expected JSON object in {settings_path}"
+        )
+        for key, expected_bin in (
+            ("rust-analyzer.server.path", "/usr/bin/rust-analyzer"),
+            ("nix.serverPath", "/usr/bin/nixd"),
+        ):
+            assert settings_doc.get(key) == expected_bin, (
+                f"{settings_path}: expected {key}={expected_bin!r}, got {settings_doc.get(key)!r}"
+            )
+        if filesystem_root is not None:
+            fs_settings = filesystem_root / settings_path.lstrip("/")
+            assert fs_settings.is_file() and not fs_settings.is_symlink(), (
+                f"Missing Machine/settings.json in filesystemRoot: {fs_settings}"
+            )
+            fs_mode = fs_settings.stat().st_mode & 0o7777
+            assert fs_mode == 0o444, (
+                f"Expected mode 0444 on {fs_settings}, got {oct(fs_mode)}"
+            )
+            assert tar_text == fs_settings.read_text(encoding="utf-8"), (
+                f"OCI top layer {settings_path} differs from filesystemRoot"
+            )
 
     assert resolve_vfs(vfs, "/usr/sbin/ldconfig", follow_final=False) is None
     assert resolve_vfs(vfs, "/sbin/ldconfig", follow_final=False) is None
@@ -646,22 +770,37 @@ def check_layout(
     usr_bin_resolved = resolve_vfs(vfs, "/usr/bin", follow_final=True)
     assert usr_bin_resolved is not None and usr_bin_resolved[1].kind == "dir"
     usr_bin_prefix = usr_bin_resolved[0]
-    cmds = {
+    all_usr_bin_entries = {
         key[-1]
         for key in vfs
         if len(key) == len(usr_bin_prefix) + 1
         and key[: len(usr_bin_prefix)] == usr_bin_prefix
     }
+    for entry in sorted(all_usr_bin_entries):
+        target = resolve_vfs(vfs, f"/usr/bin/{entry}", follow_final=True)
+        assert target is not None and target[1].kind == "file", (
+            f"/usr/bin/{entry} did not resolve to a regular file: {target}"
+        )
+        for depth in range(1, len(target[0])):
+            anc_parts = target[0][:depth]
+            anc_node = vfs.get(anc_parts)
+            assert anc_node is not None and is_traversable_by_vscode(anc_node), (
+                f"Ancestor /{'/'.join(anc_parts)} of /usr/bin/{entry} is not traversable by vscode (1000:1000): {anc_node}"
+            )
+
+    cmds = {entry for entry in all_usr_bin_entries if not entry.startswith(".")}
     missing_cmds = REQUIRED_COMMANDS - cmds
     assert not missing_cmds, f"Missing commands in /usr/bin: {sorted(missing_cmds)}"
 
-    for cmd in sorted(REQUIRED_COMMANDS):
+    for cmd in sorted(cmds):
         target = resolve_vfs(vfs, f"/usr/bin/{cmd}", follow_final=True)
         assert (
             target is not None
             and target[1].kind == "file"
-            and (target[1].mode & 0o111) != 0
-        ), f"/usr/bin/{cmd} did not resolve to an executable file: {target}"
+            and (target[1].mode & 0o111) == 0o111
+        ), (
+            f"/usr/bin/{cmd} is not executable by vscode (1000:1000, mode & 0o111 == 0o111): {target}"
+        )
 
     def check_dir_meta(path_str: str) -> tuple[int, int, int] | None:
         res = resolve_vfs(vfs, path_str, follow_final=False)
@@ -706,6 +845,7 @@ def check_layout(
         "latestDigest": desc["digest"],
         "layers": len(layers),
         "storePaths": len(seen_store_roots),
+        "closurePathsVerified": closure_verified,
         "caSourcePaths": ca_source_paths,
         "cachePools": len(mounts),
         "usrBinCount": len(cmds),
@@ -724,6 +864,30 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to data/cache-layout.json",
     )
     parser.add_argument(
+        "--filesystem-root",
+        type=Path,
+        default=None,
+        help="Optional filesystemRoot derivation path for Machine/settings.json parity",
+    )
+    parser.add_argument(
+        "--server-roots-json",
+        default=None,
+        help="Optional JSON list of VS Code server roots",
+    )
+    parser.add_argument(
+        "--closure-store-paths",
+        type=Path,
+        default=None,
+        help="Optional closureInfo/store-paths file to verify 100% shipment in OCI layers",
+    )
+    parser.add_argument(
+        "--copy-to-root",
+        dest="copy_to_roots",
+        action="append",
+        default=[],
+        help="Store path unpacked via copyToRoot rather than stored under /nix/store (repeatable)",
+    )
+    parser.add_argument(
         "--expected-revision",
         default=None,
         help="Expected org.opencontainers.image.revision label value",
@@ -735,9 +899,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Expected devcontainers.nix.dirty label value",
     )
     args = parser.parse_args(argv)
+    server_roots = (
+        tuple(json.loads(args.server_roots_json))
+        if args.server_roots_json is not None
+        else DEFAULT_SERVER_ROOTS
+    )
     check_layout(
         args.oci_dir,
         args.cache_layout,
+        filesystem_root=args.filesystem_root,
+        server_roots=server_roots,
+        closure_store_paths=args.closure_store_paths,
+        copy_to_roots=tuple(args.copy_to_roots),
         expected_revision=args.expected_revision,
         expected_dirty=args.expected_dirty,
     )

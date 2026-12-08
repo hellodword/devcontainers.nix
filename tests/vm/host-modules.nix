@@ -49,8 +49,6 @@ let
       environment.systemPackages = with pkgs; [
         skopeo
         jq
-        docker-compose
-        git
         curl
       ];
     };

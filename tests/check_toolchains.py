@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
-"""Fast zero-VM check for shipped toolchains, OCI metadata labels, Machine settings, and extensions."""
+"""Fast zero-VM check for shipped toolchains, Machine settings, and VS Code extensions."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import subprocess
-import tarfile
 import tempfile
 from pathlib import Path
-
-from compression import zstd
 
 EXPECTED_EXTENSION_COUNT = 26
 
@@ -47,18 +43,6 @@ VERSION_CHECKS: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("pi", ("--version",), None),
     ("agy", ("--version",), None),
 )
-
-
-def read_verified_json(oci_dir: Path, descriptor: dict) -> dict:
-    digest = str(descriptor.get("digest") or "")
-    assert digest.startswith("sha256:"), f"Unsupported digest: {digest!r}"
-    blob = oci_dir / "blobs" / "sha256" / digest.split(":", 1)[1]
-    assert blob.is_file(), f"Missing OCI blob: {blob}"
-    raw = blob.read_bytes()
-    assert len(raw) == descriptor["size"], (len(raw), descriptor["size"])
-    actual_digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-    assert actual_digest == digest, (actual_digest, digest)
-    return json.loads(raw.decode("utf-8"))
 
 
 def check_toolchain_binaries(usr_root: Path) -> int:
@@ -150,66 +134,13 @@ def verify_settings_payload(raw_text: str, usr_root: Path, label: str) -> None:
         )
 
 
-def check_labels_and_machine_settings(
+def check_machine_settings(
     *,
-    oci_dir: Path,
     filesystem_root: Path,
     usr_root: Path,
-    cache_layout_path: Path,
     server_roots: list[str],
 ) -> int:
-    expected_cache_layout = json.loads(cache_layout_path.read_text(encoding="utf-8"))
-    expected_mounts = expected_cache_layout.get("mounts") or []
-    expected_mount_count = len(expected_mounts)
-    assert expected_mount_count > 0, "Expected non-empty mounts in cache-layout.json"
-
-    index = json.loads((oci_dir / "index.json").read_text(encoding="utf-8"))
-    manifests = index.get("manifests") or []
-    latest_desc = next(
-        (
-            desc
-            for desc in manifests
-            if (desc.get("annotations") or {}).get("org.opencontainers.image.ref.name")
-            == "latest"
-        ),
-        None,
-    )
-    assert latest_desc is not None, f"Missing latest manifest in {oci_dir}/index.json"
-
-    manifest = read_verified_json(oci_dir, latest_desc)
-    cfg_doc = read_verified_json(oci_dir, manifest["config"])
-    labels = (cfg_doc.get("config") or {}).get("Labels") or {}
-
-    raw_meta = labels.get("devcontainer.metadata") or ""
-    assert raw_meta != "", "Missing devcontainer.metadata label"
-    meta_list = json.loads(raw_meta)
-    assert isinstance(meta_list, list) and len(meta_list) == 1, meta_list
-    meta = meta_list[0]
-    assert meta.get("init") is True, meta
-    assert meta.get("overrideCommand") is True, meta
-    assert meta.get("remoteUser") == "vscode", meta
-    assert meta.get("containerUser") == "vscode", meta
-    assert meta.get("updateRemoteUserUID") is False, meta
-    assert meta.get("privileged") is False, meta
-    assert meta.get("securityOpt") == ["label=disable"], meta
-    assert meta.get("userEnvProbe") == "loginInteractiveShell", meta
-    assert meta.get("postCreateCommand") == {
-        "devcontainer-tasks": "devcontainer-task-runner run postCreate"
-    }, meta
-    assert meta.get("postStartCommand") == {
-        "devcontainer-tasks": "devcontainer-task-runner run postStart"
-    }, meta
-
-    raw_layout = labels.get("devcontainers.nix.cache-layout") or ""
-    assert raw_layout != "", "Missing devcontainers.nix.cache-layout label"
-    label_layout = json.loads(raw_layout)
-    assert label_layout == expected_cache_layout, (
-        "OCI label devcontainers.nix.cache-layout differs from data/cache-layout.json"
-    )
-    assert len(label_layout.get("mounts") or []) == expected_mount_count, label_layout
-
     assert len(server_roots) == 3, f"Expected 3 serverRoots, got {server_roots}"
-    expected_tar_targets: dict[str, str] = {}
     for root in server_roots:
         rel_settings = f"{root.lstrip('/')}/data/Machine/settings.json"
         fs_settings = filesystem_root / rel_settings
@@ -220,46 +151,10 @@ def check_labels_and_machine_settings(
         assert fs_mode == 0o444, (
             f"Expected mode 0444 on {fs_settings}, got {oct(fs_mode)}"
         )
-        fs_text = fs_settings.read_text(encoding="utf-8")
-        verify_settings_payload(fs_text, usr_root, str(fs_settings))
-        expected_tar_targets[rel_settings] = fs_text
-
-    top_layer = manifest["layers"][-1]
-    top_blob = oci_dir / "blobs" / "sha256" / top_layer["digest"].split(":", 1)[1]
-    seen_tar_settings: set[str] = set()
-    with (
-        top_blob.open("rb") as raw_fh,
-        zstd.ZstdFile(raw_fh, mode="rb") as zf,
-        tarfile.open(fileobj=zf, mode="r|") as archive,
-    ):
-        for member in archive:
-            norm_name = "/".join(
-                part for part in member.name.split("/") if part and part != "."
-            )
-            if norm_name in expected_tar_targets:
-                assert member.isfile(), (
-                    f"Expected regular file in OCI top layer for {norm_name}"
-                )
-                tar_mode = member.mode & 0o7777
-                assert tar_mode == 0o444, (
-                    f"Expected OCI tar mode 0444 for {norm_name}, got {oct(tar_mode)}"
-                )
-                assert (member.uid, member.gid) == (0, 0), (
-                    f"Expected root:root (0:0) ownership on {norm_name}, got {(member.uid, member.gid)}"
-                )
-                extracted = archive.extractfile(member)
-                assert extracted is not None
-                tar_text = extracted.read().decode("utf-8")
-                assert tar_text == expected_tar_targets[norm_name], (
-                    f"OCI top layer {norm_name} differs from filesystemRoot"
-                )
-                seen_tar_settings.add(norm_name)
-
-    missing_tar = sorted(set(expected_tar_targets) - seen_tar_settings)
-    assert not missing_tar, (
-        f"Missing Machine/settings.json in OCI top layer: {missing_tar}"
-    )
-    return expected_mount_count
+        verify_settings_payload(
+            fs_settings.read_text(encoding="utf-8"), usr_root, str(fs_settings)
+        )
+    return len(server_roots)
 
 
 def check_extensions(
@@ -305,8 +200,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--usr-root", type=Path, required=True)
     parser.add_argument("--filesystem-root", type=Path, required=True)
-    parser.add_argument("--oci-dir", type=Path, required=True)
-    parser.add_argument("--cache-layout", type=Path, required=True)
     parser.add_argument("--server-roots-json", required=True)
     parser.add_argument("--extension-store-paths-json", required=True)
     args = parser.parse_args(argv)
@@ -315,11 +208,9 @@ def main(argv: list[str] | None = None) -> int:
     extension_store_paths = json.loads(args.extension_store_paths_json)
 
     binary_count = check_toolchain_binaries(args.usr_root)
-    mount_count = check_labels_and_machine_settings(
-        oci_dir=args.oci_dir,
+    server_root_count = check_machine_settings(
         filesystem_root=args.filesystem_root,
         usr_root=args.usr_root,
-        cache_layout_path=args.cache_layout,
         server_roots=server_roots,
     )
     extension_count = check_extensions(
@@ -330,9 +221,8 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = {
         "binariesVerified": binary_count,
-        "cacheMountsVerified": mount_count,
         "extensionsVerified": extension_count,
-        "serverRootsVerified": len(server_roots),
+        "serverRootsVerified": server_root_count,
     }
     print("TOOLCHAINS_CHECK_OK", json.dumps(summary, sort_keys=True))
     return 0

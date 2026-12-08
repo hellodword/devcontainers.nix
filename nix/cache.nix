@@ -13,10 +13,6 @@ let
     ciListenAddress = "127.0.0.2";
     port = 37515;
     optionalInclude = "/home/vscode/.local/state/devcontainer/nix-local-cache.conf";
-    daemonTrustedUsers = [
-      "root"
-      "vscode"
-    ];
   };
 
   mkPolicy = args: core.lib.cache.mkPolicy ({ inherit lib; } // args);
@@ -26,5 +22,5 @@ in
     config
     mkPolicy
     ;
-  inherit (config) public local ci;
+  inherit (config) public;
 }

@@ -3,10 +3,13 @@
   self,
   inputs,
   system ? "x86_64-linux",
+  cache,
+  images,
+  pkgs,
+  publishAppPkg,
 }:
 let
   inherit (inputs.core.lib.ci) mkProject;
-  inherit (self.lib.${system}) cache images pkgs;
   checks = self.checks.${system};
   devShell = self.devShells.${system}.default;
 in
@@ -27,7 +30,7 @@ mkProject {
         publish
         ;
       oci = self.packages.${system}.oci;
-      publish-cli = self.lib.${system}.publishAppPkg;
+      publish-cli = publishAppPkg;
       dev-shell = devShell;
     };
     exportJobs = [

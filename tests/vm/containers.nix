@@ -101,9 +101,6 @@ core.lib.testing.mkTest pkgs (_: {
 
       environment.systemPackages = [
         pkgs.python3
-        pkgs.curl
-        pkgs.jq
-        pkgs.skopeo
       ];
     };
 
@@ -269,6 +266,59 @@ core.lib.testing.mkTest pkgs (_: {
                   )
               ),
               timeout=30,
+          )
+          toolchain_loop = """
+          set -euo pipefail
+          test "$(id -un):$(id -u):$(id -g)" = "vscode:1000:1000"
+          checks=(
+            "gcc:--version"
+            "ccache:--version"
+            "cmake:--version"
+            "ninja:--version"
+            "go:version"
+            "gopls:version"
+            "rustc:--version"
+            "cargo:--version"
+            "rust-analyzer:--version"
+            "python3:--version"
+            "uv:--version"
+            "ruff:--version"
+            "node:--version"
+            "npm:--version"
+            "pnpm:--version"
+            "eslint:--version"
+            "nixd:--version"
+            "nixfmt:--version"
+            "shellcheck:--version"
+            "shfmt:--version"
+            "taplo:--version"
+            "protoc:--version"
+            "buf:--version"
+            "wayland-info:--help"
+            "codex:--version"
+            "opencode:--version"
+            "paseo:--version"
+            "pi:--version"
+            "agy:--version"
+          )
+          test "''${#checks[@]}" -eq 29
+          for item in "''${checks[@]}"; do
+            bin="''${item%%:*}"
+            flag="''${item#*:}"
+            resolved="$(command -v "$bin")"
+            test "$resolved" = "/usr/bin/$bin"
+            if ! out="$("$bin" "$flag" </dev/null 2>&1)"; then
+              printf '%s %s failed:\n%s\n' "$bin" "$flag" "$out" >&2
+              exit 1
+            fi
+            if [ "$bin" = "rustc" ]; then
+              printf '%s\n' "$out" | grep -Fiq nightly
+            fi
+          done
+          """
+          machine.succeed(
+              as_desktop(f"docker exec {cname} bash -c " + q(toolchain_loop)),
+              timeout=90,
           )
           stop_elapsed_str = machine.succeed(
               as_desktop(
