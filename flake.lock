@@ -37,11 +37,11 @@
       },
       "locked": {
         "dir": "infra",
-        "lastModified": 1796729973,
-        "narHash": "sha256-ieKAFBeMW2W6KNxLgcbstyS1CrKB8TkWYug52l23Dxc=",
+        "lastModified": 1796734483,
+        "narHash": "sha256-aXq+glUODwS6C5DCnDsyFsf2i3fcOY4zogVlqoJQ84E=",
         "owner": "hellodword",
         "repo": "nixos-config",
-        "rev": "6c855fc424e9772c8a92311c8aeaaf7f271b8aa0",
+        "rev": "1e4ca07e354af22ce38567bd4b7379663a56486f",
         "type": "github"
       },
       "original": {
