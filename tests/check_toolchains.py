@@ -39,7 +39,6 @@ VERSION_CHECKS: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("wayland-info", ("--help",), None),
     ("codex", ("--version",), None),
     ("opencode", ("--version",), None),
-    ("paseo", ("--version",), None),
     ("pi", ("--version",), None),
     ("agy", ("--version",), None),
 )

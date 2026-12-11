@@ -297,7 +297,6 @@ core.lib.testing.mkTest pkgs (_: {
             "wayland-info:--help"
             "codex:--version"
             "opencode:--version"
-            "paseo:--version"
             "pi:--version"
             "agy:--version"
           )
@@ -704,7 +703,6 @@ core.lib.testing.mkTest pkgs (_: {
                       'test -s /etc/machine-id && '
                       'codex --version >/dev/null && '
                       'opencode --version >/dev/null && '
-                      'paseo --version >/dev/null && '
                       'pi --version >/dev/null && '
                       'agy --version >/dev/null'
                   )

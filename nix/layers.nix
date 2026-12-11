@@ -150,7 +150,6 @@ let
       pinnedLeaves = [
         "${agents.opencode}"
         "${agents.codex}"
-        "${agents.paseo}"
         "${agents.pi}"
       ];
     }
