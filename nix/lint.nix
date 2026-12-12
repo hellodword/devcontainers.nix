@@ -9,7 +9,7 @@
 let
   excludedSet = self.lib.ci.scopes.default.cache.excludedPaths;
   expectedExcluded =
-    (map toString images.agents.restrictedPackages)
+    (map toString images.restrictedCliPackages)
     ++ (map toString images.editor.restrictedPackages)
     ++ [
       (toString pkgs.vscode)

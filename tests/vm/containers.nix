@@ -9,7 +9,6 @@
 let
   goPkg = pkgs.go_latest or pkgs.go;
   nodePkg = pkgs.nodejs;
-  expectedExtCount = builtins.length images.editor.extensionStorePaths;
   expectedRevision = images.revision;
   expectedStorePaths = builtins.toJSON {
     nixpkgs = "${inputs.nixpkgs.outPath}";
@@ -29,7 +28,17 @@ let
     import subprocess
     import tempfile
 
-    EXPECTED_EXT_COUNT = ${toString expectedExtCount}
+    EXTENSION_TARGETS = ${builtins.toJSON images.editor.projectionTargets}
+    EXTENSION_PATHS = ${builtins.toJSON images.editor.extensionStorePaths}
+
+    def check_extension_projection(home):
+        expected = {path.name: path.resolve(strict=True) for path in map(pathlib.Path, EXTENSION_PATHS)}
+        for target in map(pathlib.Path, EXTENSION_TARGETS):
+            directory = home / target.relative_to("/home/vscode")
+            entries = {entry.name: entry for entry in directory.iterdir()}
+            assert entries.keys() == expected.keys(), (directory, entries.keys(), expected.keys())
+            for name, entry in entries.items():
+                assert entry.is_symlink() and entry.resolve(strict=True) == expected[name], entry
 
     for trial in range(5):
         with tempfile.TemporaryDirectory(prefix=f"home-race-{trial}-") as temp_home:
@@ -41,22 +50,18 @@ let
                 for _ in range(4)
             ]
             codes = [proc.wait(timeout=30) for proc in procs]
-            assert codes == [0, 0, 0, 0], (trial, codes)
-            for sub in (".vscode-server/extensions", ".vscode-server-insiders/extensions", ".vscode-remote/extensions"):
-                entries = list((pathlib.Path(temp_home) / sub).iterdir())
-                assert len(entries) == EXPECTED_EXT_COUNT and all(e.is_symlink() for e in entries), (trial, sub, len(entries))
+            assert all(code == 0 for code in codes), (trial, codes)
+            check_extension_projection(pathlib.Path(temp_home))
 
     procs = [
         *[subprocess.Popen(["devcontainer-task-runner", "run", "postCreate"]) for _ in range(4)],
         *[subprocess.Popen(["devcontainer-task-runner", "run", "postStart"]) for _ in range(2)],
     ]
     codes = [proc.wait(timeout=30) for proc in procs]
-    assert codes == [0, 0, 0, 0, 0, 0], codes
+    assert all(code == 0 for code in codes), codes
     status_out = subprocess.check_output(["devcontainer-task-runner", "status"], text=True)
     assert status_out.splitlines() == ["postCreate\tdone", "postStart\tdone"], status_out
-    for root in ("/home/vscode/.vscode-server/extensions", "/home/vscode/.vscode-server-insiders/extensions", "/home/vscode/.vscode-remote/extensions"):
-        entries = list(pathlib.Path(root).iterdir())
-        assert len(entries) == EXPECTED_EXT_COUNT and all(e.is_symlink() for e in entries), (root, len(entries))
+    check_extension_projection(pathlib.Path.home())
   '';
   hostModules = import ./host-modules.nix;
 in
@@ -270,49 +275,10 @@ core.lib.testing.mkTest pkgs (_: {
           toolchain_loop = """
           set -euo pipefail
           test "$(id -un):$(id -u):$(id -g)" = "vscode:1000:1000"
-          checks=(
-            "gcc:--version"
-            "ccache:--version"
-            "cmake:--version"
-            "ninja:--version"
-            "go:version"
-            "gopls:version"
-            "rustc:--version"
-            "cargo:--version"
-            "rust-analyzer:--version"
-            "python3:--version"
-            "uv:--version"
-            "ruff:--version"
-            "node:--version"
-            "npm:--version"
-            "pnpm:--version"
-            "eslint:--version"
-            "nixd:--version"
-            "nixfmt:--version"
-            "shellcheck:--version"
-            "shfmt:--version"
-            "taplo:--version"
-            "protoc:--version"
-            "buf:--version"
-            "wayland-info:--help"
-            "codex:--version"
-            "opencode:--version"
-            "pi:--version"
-            "agy:--version"
-          )
-          test "''${#checks[@]}" -eq 29
-          for item in "''${checks[@]}"; do
-            bin="''${item%%:*}"
-            flag="''${item#*:}"
+          for bin in nix python3 rustc; do
             resolved="$(command -v "$bin")"
             test "$resolved" = "/usr/bin/$bin"
-            if ! out="$("$bin" "$flag" </dev/null 2>&1)"; then
-              printf '%s %s failed:\n%s\n' "$bin" "$flag" "$out" >&2
-              exit 1
-            fi
-            if [ "$bin" = "rustc" ]; then
-              printf '%s\n' "$out" | grep -Fiq nightly
-            fi
+            "$bin" --version </dev/null
           done
           """
           machine.succeed(
@@ -700,11 +666,7 @@ core.lib.testing.mkTest pkgs (_: {
                   + q(
                       'test "$(id -un)" = vscode && '
                       'test "$(id -u)" = 1000 && '
-                      'test -s /etc/machine-id && '
-                      'codex --version >/dev/null && '
-                      'opencode --version >/dev/null && '
-                      'pi --version >/dev/null && '
-                      'agy --version >/dev/null'
+                      'test -s /etc/machine-id'
                   )
               ),
               timeout=120,

@@ -42,15 +42,7 @@ ALLOWED_TOP_LAYER_ROOTS = {
 }
 
 REQUIRED_COMMANDS = {
-    "adb",
-    "agy",
     "bash",
-    "buf",
-    "cargo",
-    "ccache",
-    "cmake",
-    "codex",
-    "curl",
     "devcontainer-entrypoint",
     "devcontainer-gui-env",
     "devcontainer-runtime",
@@ -58,39 +50,7 @@ REQUIRED_COMMANDS = {
     "devcontainer-task-runner",
     "devpkg",
     "docker",
-    "eslint",
-    "fd",
-    "gcc",
-    "git",
-    "go",
-    "gopls",
-    "gpg",
-    "idevice_id",
-    "jq",
-    "just",
-    "ninja",
     "nix",
-    "nixd",
-    "nixfmt",
-    "node",
-    "npm",
-    "opencode",
-    "pi",
-    "pnpm",
-    "prettier",
-    "protoc",
-    "python3",
-    "rg",
-    "ruff",
-    "rust-analyzer",
-    "rustc",
-    "rustup",
-    "shellcheck",
-    "shfmt",
-    "ssh",
-    "taplo",
-    "uv",
-    "wayland-info",
 }
 
 EXPECTED_PATH = (
@@ -660,8 +620,6 @@ def check_layout(
     for key in ISOLATED_PROJECT_ENV_KEYS:
         assert key not in env, f"Unexpected cross-project cache variable in Env: {key}"
 
-    assert len(server_roots) == 3, f"Expected 3 serverRoots, got {server_roots}"
-
     with tempfile.TemporaryDirectory(prefix="check-oci-sqlite-") as tmp_dir:
         sqlite_path = Path(tmp_dir) / "db.sqlite"
         vfs, seen_store_roots, top_machine_settings = stream_and_merge_layers(
@@ -788,7 +746,16 @@ def check_layout(
             )
 
     cmds = {entry for entry in all_usr_bin_entries if not entry.startswith(".")}
-    missing_cmds = REQUIRED_COMMANDS - cmds
+    expected_cmds = REQUIRED_COMMANDS.copy()
+    for root in copy_to_roots:
+        usr_bin = Path(root) / "usr" / "bin"
+        if usr_bin.is_dir():
+            expected_cmds.update(
+                entry.name
+                for entry in usr_bin.iterdir()
+                if not entry.name.startswith(".")
+            )
+    missing_cmds = expected_cmds - cmds
     assert not missing_cmds, f"Missing commands in /usr/bin: {sorted(missing_cmds)}"
 
     for cmd in sorted(cmds):

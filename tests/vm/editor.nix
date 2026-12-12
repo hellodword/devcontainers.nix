@@ -5,7 +5,6 @@
   images,
 }:
 let
-  expectedExtCount = builtins.length images.editor.extensionStorePaths;
   playwrightPython = pkgs.python3.withPackages (p: [ p.playwright ]);
 
   editorSessionPy = pkgs.writeText "editor-session.py" ''
@@ -279,7 +278,6 @@ let
     ext_count="$(python3 -c '
     import json, pathlib, sys
     expected = json.loads(sys.argv[1])
-    assert len(expected) == ${toString expectedExtCount}, len(expected)
     for root in (
         "/home/vscode/.vscode-server/extensions",
         "/home/vscode/.vscode-server-insiders/extensions",
@@ -294,7 +292,6 @@ let
             assert (dest / "package.json").is_file(), f"Missing package.json in {dest}"
     print(len(expected))
     ' ${pkgs.lib.escapeShellArg (builtins.toJSON images.editor.extensionStorePaths)})"
-    test "$ext_count" = "${toString expectedExtCount}"
 
     # Representative built-in language tools.
     ra_ver="$(rust-analyzer --version)"
@@ -768,7 +765,6 @@ core.lib.testing.mkTest pkgs (
               assert report["status"] == "ok", report
               assert report["user"] == "vscode" and report["uid"] == 1000, report
               assert report["cwd"] == "/workspaces/workspace", report
-              assert report["projectedExtensions"] == ${toString expectedExtCount}, report
               assert report["guiStatus"].get("backend") == "wayland", report
               assert report["guiStatus"].get("wayland_socket_valid") == "1", report
               cid = report["containerId"]

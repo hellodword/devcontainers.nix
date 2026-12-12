@@ -134,10 +134,10 @@ nix run .#nix-cache -- install
 
 ## OCI Layers and Digest Preservation
 
-`nix build .#oci` produces a `zstd`-compressed fine-grained OCI Image Layout directory (`index.json` targeting `latest`, within a `45..95` layer budget):
+`nix build .#oci` produces a `zstd`-compressed OCI Image Layout. Its `index.json` targets `latest` and the build checks a `45..95` layer budget.
 
-1. **Open-source `/nix/store` domains (13 domains)**: 13 ordered domains covering core system libraries/locales/fonts, CLI utilities and `nix`, language toolchains (`C/C++`, `Go`, `Python`, `Node.js LTS`, `Nix/Formats`), `nixpkgs`, `nix-index-database`, 25 open-source VS Code extensions, open-source coding agents (`opencode`, `codex`, `pi`), `Rust Nightly` + `rust-overlay`, and repository `devcontainer-runtime` helpers. Store paths `>= 32 MiB` receive dedicated solo layers while smaller paths hash deterministically into `pname` buckets, with zero physical store-path duplication across layers.
-2. **Restricted leaf `/nix/store` domains (2 domains)**: `ms-python.vscode-pylance` and `antigravity-cli` (`agy`) sit above all 13 open-source domains (15 `/nix/store` domains total) so upstream updates to open-source packages or repository runtime scripts reuse lower layers cleanly.
-3. **Top customization layer**: `/usr`, `/etc`, pre-created `1000:1000` user/cache directories, `/workspaces` (`01777`), and initialized Nix SQLite database (`/nix/var/nix/db/db.sqlite` + `/nix/var/nix/gcroots/docker/`), containing zero ordinary `/nix/store` package entries.
+Store domains with size-based splitting place paths of at least `32 MiB` in dedicated layers and hash smaller paths into deterministic `pname` buckets. Independently updated CLI packages have dedicated leaf layers. Domains share store paths through lower layers, and restricted packages sit above the redistributable store layers. [Layer definitions](../nix/layers.nix)
+
+The top layer contains `/usr`, `/etc`, user and cache directories owned by `1000:1000`, `/workspaces` with mode `01777`, and the initialized Nix database and GC roots.
 
 Release publication (`scripts/publish.py`) verifies `org.opencontainers.image.revision == <commit-sha>` and `devcontainers.nix.dirty == "false"` before copying the manifest with `skopeo copy --preserve-digests`, guaranteeing that `:sha-<commit>` and `:latest` share the exact byte-for-byte manifest digest produced during verification.

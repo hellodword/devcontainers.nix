@@ -11,12 +11,22 @@
 let
   inherit (pkgs) nix2container;
   editor = import ./editor.nix { inherit pkgs lib; };
+  collectCli =
+    entries:
+    let
+      specs = map (entry: if lib.isDerivation entry then { package = entry; } else entry) entries;
+    in
+    {
+      packages = map (spec: spec.package) specs;
+      checks = lib.concatMap (spec: spec.checks or [ ]) specs;
+    };
   foundation = import ./foundation.nix {
     inherit
       pkgs
       lib
       inputs
       cache
+      collectCli
       ;
   };
   runtime = import ../runtime {
@@ -29,7 +39,19 @@ let
     nixPackage = foundation.wrappedNix;
     inherit (foundation) runtimeLibProfile buildLibProfile;
   };
-  agents = import ./agents.nix { inherit inputs system; };
+  independentCli = import ./agents.nix { inherit inputs system collectCli; };
+  restrictedCliDrvs =
+    (cache.mkPolicy {
+      flakeOutPath = toString self.outPath;
+      candidates = foundation.cliUsrPackages ++ independentCli.packages;
+    }).excludedDerivations;
+  splitCli = builtins.partition (package: builtins.elem package.drvPath restrictedCliDrvs);
+  foundationCli = splitCli foundation.cliUsrPackages;
+  independentCliGroups = splitCli independentCli.packages;
+  independentOssCli = lib.sortOn lib.getName independentCliGroups.wrong;
+  independentCliPackages = independentOssCli ++ independentCliGroups.right;
+  restrictedCliPackages = foundationCli.right ++ independentCliGroups.right;
+  cliChecks = foundation.cliChecks ++ independentCli.checks;
 
   cToolchain = import ./toolchains/c.nix { inherit pkgs; };
   rustModule = import ./toolchains/rust.nix { inherit pkgs; };
@@ -77,10 +99,15 @@ let
       nixLangToolchain
       formatsToolchain
       rustModule
-      agents
       editor
       runtime
       ;
+    cli = {
+      foundationPackages = foundationCli.wrong;
+      independentPackages = independentOssCli;
+      restrictedPackages = restrictedCliPackages;
+      pinnedLeaves = map toString independentCliGroups.wrong;
+    };
   };
 
   revision =
@@ -166,7 +193,8 @@ let
     inherit (editor) projectionTargets extensionStorePaths;
   };
 
-  usrPaths = foundation.usrPackages ++ agents.allPackages ++ toolchainsUsrPackages ++ runtime.helpers;
+  usrPaths =
+    foundation.usrPackages ++ independentCliPackages ++ toolchainsUsrPackages ++ runtime.helpers;
 
   usrRoot = pkgs.buildEnv {
     name = "devcontainer-usr";
@@ -890,7 +918,9 @@ in
     revision
     runtime
     foundation
-    agents
+    independentCliPackages
+    restrictedCliPackages
+    cliChecks
     editor
     rustToolchain
     toolchainsUsrPackages

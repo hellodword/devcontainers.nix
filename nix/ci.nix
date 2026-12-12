@@ -56,19 +56,16 @@ mkProject {
       candidates =
         images.foundation.storeDeps
         ++ images.toolchainsUsrPackages
-        ++ images.agents.allPackages
+        ++ images.independentCliPackages
         ++ images.editor.allPackages
         ++ checks.vm-editor.nodes.machine.environment.systemPackages
         ++ (devShell.nativeBuildInputs or [ ])
         ++ (devShell.buildInputs or [ ]);
-      extraRestricted =
-        images.agents.restrictedPackages
-        ++ images.editor.restrictedPackages
-        ++ [
-          pkgs.vscode
-          pkgs.vscode.vscodeServer
-          pkgs.vscode-extensions.ms-vscode-remote.remote-containers
-        ];
+      extraRestricted = images.editor.restrictedPackages ++ [
+        pkgs.vscode
+        pkgs.vscode.vscodeServer
+        pkgs.vscode-extensions.ms-vscode-remote.remote-containers
+      ];
       extraExcluded = [
         images.image
         images.oci

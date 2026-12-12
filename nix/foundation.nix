@@ -4,6 +4,7 @@
   lib,
   inputs,
   cache,
+  collectCli,
 }:
 let
   shellAndArchivePackages = with pkgs; [
@@ -123,7 +124,8 @@ let
   ]
   ++ fontPackages;
 
-  cliUsrPackages = shellAndArchivePackages ++ vcsAndNetworkPackages ++ cliContainerPackages;
+  cli = collectCli (shellAndArchivePackages ++ vcsAndNetworkPackages ++ cliContainerPackages);
+  cliUsrPackages = cli.packages;
 
   usrPackages = runtimeUsrPackages ++ cliUsrPackages ++ nixIndexUsrPackages;
 
@@ -412,6 +414,7 @@ let
   '';
 in
 {
+  cliChecks = cli.checks;
   inherit
     wrappedNix
     usrPackages

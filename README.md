@@ -1,6 +1,6 @@
 # devcontainers.nix
 
-Modular Nix/OCI development container image (`ghcr.io/hellodword/devcontainers-dev:latest`) for VS Code Dev Containers, standalone `docker run` sessions, and coding-agent CLIs.
+Modular Nix/OCI development container image (`ghcr.io/hellodword/devcontainers-dev:latest`) for VS Code Dev Containers and standalone `docker run` sessions.
 
 ## Capabilities
 
@@ -8,16 +8,15 @@ Modular Nix/OCI development container image (`ghcr.io/hellodword/devcontainers-d
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | Default user & workdir            | `vscode` (`1000:1000`), `/workspaces` (`01777`)                                                                |
 | Entrypoint & supervisor           | `/usr/bin/devcontainer-entrypoint` (`tini -g`)                                                                 |
-| Shell, VCS, network & Nix CLI     | `bash`, `git`, `ssh`, `gpg`, `jq`, `rg`, `fd`, `just`, `docker`, `nix`, `devpkg`                               |
-| Agent CLIs in `/usr/bin`          | `codex`, `opencode`, `pi`, `agy`                                                                               |
-| Language toolchains in `/usr/bin` | C/C++ (`gcc`, `ccache`, `cmake`, `ninja`), Rust **Nightly**, Go, Python, Node.js LTS/TypeScript, Nix, Protobuf |
-| Offline VS Code extensions        | 26 extensions + read-only `Machine/settings.json`                                                              |
+| CLI tools in `/usr/bin`          | Shell, VCS, networking, containers, and Nix. See [Maintaining built-in CLI tools](#maintaining-built-in-cli-tools). |
+| Language toolchains in `/usr/bin` | C/C++, Rust Nightly, Go, Python, Node.js LTS, Nix, and format tooling |
+| Offline VS Code extensions        | Preinstalled extensions and read-only `Machine/settings.json` |
 | `devcontainer.metadata` label     | `init`, `overrideCommand`, `.devcontainer` read-only mount, `devcontainer-tasks` (`postCreate` / `postStart`)  |
 | Declarative cache contract        | `data/cache-layout.json` and OCI label `devcontainers.nix.cache-layout`                                        |
 | Native Wayland forwarding         | `devcontainer-gui-env` + `wayland-info`                                                                        |
 | GitHub CLI (`gh`)                 | Omitted by design                                                                                              |
 
-> **Rust toolchain channel**: The image provides the **Rust Nightly** toolchain by default (`rustc`, `cargo`, `rust-src`, `rustfmt`, `clippy`, `rust-analyzer`, alongside `rustup`). Projects targeting Rust Stable or a pinned compiler release declare a `rust-toolchain.toml` in the repository root or provide a pinned toolchain through a project `flake.nix` `devShell`; see [docs/packages-and-devshell.md](docs/packages-and-devshell.md).
+Use a project `rust-toolchain.toml` or Nix `devShell` to select Rust Stable or a pinned compiler release. [Rust version pinning](docs/packages-and-devshell.md#rust-nightly-default-and-pinning-project-versions)
 
 ## Quick Start
 
@@ -61,6 +60,19 @@ nix run .#verify -- --skip-vms
 # Validate against a local unpushed core infra checkout without modifying flake.lock:
 nix run .#verify -- --override-input core "git+file:///workspaces/nixos-config?dir=infra"
 ```
+
+### Maintaining built-in CLI tools
+
+Add or remove a package in its source list. A plain package installs the tool. A record with `checks` also runs the listed commands during the fast toolchain check. [Nixpkgs CLI packages](nix/foundation.nix), [CLI packages from the independent tool input](nix/agents.nix)
+
+```nix
+{
+  package = pkgs.hello;
+  checks = [ [ "hello" "--help" ] ];
+}
+```
+
+Run `nix build --no-link .#checks.x86_64-linux.toolchains` to check the assembled tools.
 
 ## Image Tags and Digest Pinning
 

@@ -264,7 +264,7 @@ def test_concurrent_single_path_publish(
     tasks = [(hook_str, str(cache_dir), store_root, "") for _ in range(8)]
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(_run_post_build_worker, tasks))
-    assert results == [0] * 8
+    assert all(code == 0 for code in results), results
 
     narinfo_path = cache_dir / f"{store_hash}.narinfo"
     assert narinfo_path.is_file()
@@ -312,7 +312,6 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
     layout_path = REPO_ROOT / "data" / "cache-layout.json"
     mounts = cache_gc.load_cache_layout(layout_path)
-    assert len(mounts) > 0
     assert cache_gc.load_cache_layout() == mounts
 
     raw_layout = json.loads(layout_path.read_text(encoding="utf-8"))

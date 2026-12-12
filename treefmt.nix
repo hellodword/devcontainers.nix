@@ -14,8 +14,6 @@
     includes = [
       "*.json"
       "*.jsonc"
-      "*.md"
-      "*.markdown"
       "*.yml"
       "*.yaml"
       "*.js"

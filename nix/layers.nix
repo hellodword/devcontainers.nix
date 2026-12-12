@@ -12,7 +12,7 @@
   nixLangToolchain,
   formatsToolchain,
   rustModule,
-  agents,
+  cli,
   editor,
   runtime,
 }:
@@ -100,7 +100,7 @@ let
     }
     {
       name = "foundation-cli";
-      deps = expandUsrOutputs foundation.cliUsrPackages;
+      deps = expandUsrOutputs cli.foundationPackages;
       smallBuckets = 4;
     }
     {
@@ -145,13 +145,9 @@ let
     }
     {
       name = "agents-oss";
-      deps = expandUsrOutputs agents.ossPackages;
+      deps = expandUsrOutputs cli.independentPackages;
       smallBuckets = 2;
-      pinnedLeaves = [
-        "${agents.opencode}"
-        "${agents.codex}"
-        "${agents.pi}"
-      ];
+      inherit (cli) pinnedLeaves;
     }
     {
       name = "toolchain-rust";
@@ -173,7 +169,7 @@ let
     }
     {
       name = "agents-restricted";
-      deps = expandUsrOutputs agents.restrictedPackages;
+      deps = expandUsrOutputs cli.restrictedPackages;
       singleLayer = true;
     }
   ];
@@ -200,7 +196,7 @@ let
         deps = [ ];
         layers = [ ];
       }
-      domainSpecs;
+      (builtins.filter (spec: spec.deps != [ ]) domainSpecs);
 
   imageLayers = foldedDomains.layers;
 in

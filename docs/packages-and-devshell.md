@@ -2,17 +2,7 @@
 
 ## Built-in Language and Format Toolchains
 
-All language toolchains reside in dedicated `/nix/store` domain layers, linked into `/usr/bin`, anchored by `/nix/var/nix/gcroots/docker/` GC roots, and paired with 26 offline VS Code extensions plus declarative cache environment variables from [`data/cache-layout.json`](../data/cache-layout.json).
-
-### Included Toolchain Matrix
-
-- **C / C++ & Build Systems**: `gcc`, `binutils`, `ccache` (`CCACHE_MAXSIZE=20G`), `pkg-config`, `cmake`, `ninja`, `meson`, `muon`, `gnumake`, `autoconf`, `automake`, `libtool`, plus `glibc.dev`, `patchelf`, `stdenv`, and `zlib` headers/libraries in `/nix/store`.
-- **Rust**: Nightly `rustc`, `cargo`, `rust-src`, `rustfmt`, `clippy`, `rust-analyzer`, `cargo-nextest`, `cargo-edit`, `cargo-audit`, and `rustup` (assembled from `toolchain.minimal` with `enableLibsecret = true` and explicit extensions, omitting offline HTML documentation).
-- **Go**: `go`, `gopls`, `dlv` (`delve`), `golangci-lint`, `gotools`, `govulncheck`, `gotests`, `gomodifytags`, `impl`, and `protoc-gen-go`.
-- **Python**: `python3`, `pip`, `uv`, `pipx`, `ruff`, `mypy`, `pytest`, `ipython`, `black`, `pylint`, and `bandit`.
-- **Node.js, TypeScript & Web**: Node.js LTS (`node`, `npm`), `corepack`, `pnpm`, `yarn`, `tsc` (`typescript`), `typescript-language-server`, `eslint`, `node-gyp`, `vue-language-server`, `tailwindcss-language-server`, and `stylelint`.
-- **Nix**: `nixd`, `nil`, `nixfmt`, `alejandra`, `statix`, `deadnix`, `treefmt`, `nix-index` (`nix-locate`), `comma` (`,`), and `man`.
-- **Formats, Linting & Protobuf**: `just`, `just-lsp`, `prettier`, `shellcheck`, `shfmt`, `editorconfig`, `taplo`, `yaml-language-server`, `lemminx`, `minijinja-cli`, `protoc`, `protols`, `buf`, `protolint`, `grpcurl`, `api-linter`, and `wayland-info`.
+The language and format toolchains ship in dedicated `/nix/store` layers. Their executables are linked into `/usr/bin`, and `/nix/var/nix/gcroots/docker/` anchors their store paths for offline use. The image also provides offline editor extensions and configures shared caches. [Toolchain declarations](../nix/toolchains), [VS Code configuration](../nix/editor.nix), [Cache layout](../data/cache-layout.json)
 
 ## Rust Nightly Default and Pinning Project Versions
 

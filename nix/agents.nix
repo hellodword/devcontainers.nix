@@ -1,29 +1,47 @@
-# Agent CLI packages split into redistributable open-source and restricted unfree layers.
-{ inputs, system }:
-let
-  codex = inputs.llm-agents.packages.${system}.codex;
-  opencode = inputs.llm-agents.packages.${system}.opencode;
-  pi = inputs.llm-agents.packages.${system}.pi;
-  antigravity-cli = inputs.llm-agents.packages.${system}.antigravity-cli;
-in
+# CLI packages from the independently updated tool input, in OCI leaf order.
 {
-  inherit
-    codex
-    opencode
-    pi
-    ;
-  ossPackages = [
-    codex
-    opencode
-    pi
-  ];
-  restrictedPackages = [
-    antigravity-cli
-  ];
-  allPackages = [
-    codex
-    opencode
-    pi
-    antigravity-cli
-  ];
-}
+  inputs,
+  system,
+  collectCli,
+}:
+collectCli (
+  with inputs.llm-agents.packages.${system};
+  [
+    {
+      package = opencode;
+      checks = [
+        [
+          "opencode"
+          "--version"
+        ]
+      ];
+    }
+    {
+      package = codex;
+      checks = [
+        [
+          "codex"
+          "--version"
+        ]
+      ];
+    }
+    {
+      package = pi;
+      checks = [
+        [
+          "pi"
+          "--version"
+        ]
+      ];
+    }
+    {
+      package = antigravity-cli;
+      checks = [
+        [
+          "agy"
+          "--version"
+        ]
+      ];
+    }
+  ]
+)

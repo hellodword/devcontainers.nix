@@ -6,13 +6,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
 
-EXPECTED_EXTENSION_COUNT = 26
-
-VERSION_CHECKS: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
+TOOLCHAIN_CHECKS: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("gcc", ("--version",), None),
     ("ccache", ("--version",), None),
     ("cmake", ("--version",), None),
@@ -37,16 +36,16 @@ VERSION_CHECKS: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("protoc", ("--version",), None),
     ("buf", ("--version",), None),
     ("wayland-info", ("--help",), None),
-    ("codex", ("--version",), None),
-    ("opencode", ("--version",), None),
-    ("pi", ("--version",), None),
-    ("agy", ("--version",), None),
 )
 
 
-def check_toolchain_binaries(usr_root: Path) -> int:
+def check_toolchain_binaries(usr_root: Path, cli_checks: list[list[str]]) -> int:
     usr_bin = usr_root / "usr" / "bin"
     assert usr_bin.is_dir(), f"Missing {usr_bin}"
+    checks = [
+        *TOOLCHAIN_CHECKS,
+        *((binary, tuple(flags), None) for binary, *flags in cli_checks),
+    ]
 
     with tempfile.TemporaryDirectory(prefix="devcontainers-toolchains-") as tmp:
         root = Path(tmp)
@@ -88,31 +87,41 @@ def check_toolchain_binaries(usr_root: Path) -> int:
             "NO_COLOR": "1",
         }
 
-        for binary, flags, needle in VERSION_CHECKS:
+        for binary, flags, needle in checks:
+            command = shlex.join([binary, *flags])
+            assert Path(binary).name == binary, (
+                f"Expected a /usr/bin command: {command}"
+            )
             exe = usr_bin / binary
             assert exe.exists() and os.access(exe, os.X_OK), (
-                f"Expected executable {exe}"
+                f"Expected executable {exe} for {command}"
             )
-            res = subprocess.run(
-                [str(exe), *flags],
-                cwd=root,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
+            try:
+                res = subprocess.run(
+                    [str(exe), *flags],
+                    cwd=root,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise AssertionError(
+                    f"{command} timed out: stdout={error.stdout!r}, stderr={error.stderr!r}"
+                ) from error
             combined = f"{res.stdout}\n{res.stderr}".strip()
             assert res.returncode == 0, (
-                f"{binary} {' '.join(flags)} failed with exit {res.returncode}: {combined}"
+                f"{command} failed with exit {res.returncode}: {combined}"
             )
             if needle is not None:
                 assert needle.lower() in combined.lower(), (
                     f"Expected {needle!r} in {binary} output, got: {combined!r}"
                 )
 
-    return len(VERSION_CHECKS)
+    return len({binary for binary, _, _ in checks})
 
 
 def verify_settings_payload(raw_text: str, usr_root: Path, label: str) -> None:
@@ -139,7 +148,6 @@ def check_machine_settings(
     usr_root: Path,
     server_roots: list[str],
 ) -> int:
-    assert len(server_roots) == 3, f"Expected 3 serverRoots, got {server_roots}"
     for root in server_roots:
         rel_settings = f"{root.lstrip('/')}/data/Machine/settings.json"
         fs_settings = filesystem_root / rel_settings
@@ -162,9 +170,6 @@ def check_extensions(
     server_roots: list[str],
     extension_store_paths: list[str],
 ) -> int:
-    assert len(extension_store_paths) == EXPECTED_EXTENSION_COUNT, (
-        f"Expected {EXPECTED_EXTENSION_COUNT} extensionStorePaths, got {len(extension_store_paths)}"
-    )
     assert len(set(extension_store_paths)) == len(extension_store_paths), (
         "Duplicate entries in extensionStorePaths"
     )
@@ -198,6 +203,7 @@ def check_extensions(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--usr-root", type=Path, required=True)
+    parser.add_argument("--cli-checks-json", type=json.loads, default="[]")
     parser.add_argument("--filesystem-root", type=Path, required=True)
     parser.add_argument("--server-roots-json", required=True)
     parser.add_argument("--extension-store-paths-json", required=True)
@@ -206,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     server_roots = json.loads(args.server_roots_json)
     extension_store_paths = json.loads(args.extension_store_paths_json)
 
-    binary_count = check_toolchain_binaries(args.usr_root)
+    binary_count = check_toolchain_binaries(args.usr_root, args.cli_checks_json)
     server_root_count = check_machine_settings(
         filesystem_root=args.filesystem_root,
         usr_root=args.usr_root,

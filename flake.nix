@@ -259,6 +259,7 @@
               mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
               ${pkgs.python3}/bin/python3 -sE ${toolchainsTestSrc}/tests/check_toolchains.py \
                 --usr-root ${images.usrRoot} \
+                --cli-checks-json ${lib.escapeShellArg (builtins.toJSON images.cliChecks)} \
                 --filesystem-root ${images.filesystemRoot} \
                 --server-roots-json ${lib.escapeShellArg (builtins.toJSON images.editor.serverRoots)} \
                 --extension-store-paths-json ${lib.escapeShellArg (builtins.toJSON images.editor.extensionStorePaths)}
