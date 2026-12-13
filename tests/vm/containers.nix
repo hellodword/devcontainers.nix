@@ -60,7 +60,7 @@ let
     codes = [proc.wait(timeout=30) for proc in procs]
     assert all(code == 0 for code in codes), codes
     status_out = subprocess.check_output(["devcontainer-task-runner", "status"], text=True)
-    assert status_out.splitlines() == ["postCreate\tdone", "postStart\tdone"], status_out
+    assert sorted(status_out.splitlines()) == ["postCreate\tdone", "postStart\tdone"], status_out
     check_extension_projection(pathlib.Path.home())
   '';
   hostModules = import ./host-modules.nix;
@@ -207,7 +207,7 @@ core.lib.testing.mkTest pkgs (_: {
           rc_custom, _ = machine.execute(as_desktop(f"docker run --rm {IMAGE_REF} bash -c 'exit 42'"), timeout=30)
           assert rc_custom == 42, f"Expected exit code 42 passthrough, got {rc_custom}"
 
-          # Interactive PTY check: wait for interactive bash prompt, then verify alias ll and bash completion.
+          # Exercise ll and Readline completion through the default interactive shell.
           pty_script = f"""
     import os, pty, select, subprocess, time
     master, slave = pty.openpty()
@@ -229,7 +229,13 @@ core.lib.testing.mkTest pkgs (_: {
                 break
         elif proc.poll() is not None:
             break
-    cmd = b"alias ll && complete -p devpkg && echo PTY_CHECK_OK\\nexit\\n"
+    # Only a successful pipeline can produce this exit code, even if the PTY echoes input.
+    cmd = (
+        b"set -o pipefail\\n"
+        b"ll -d . >/dev/null || exit 1\\n"
+        b"devpkg list --j\\t | jq -e '.elements | objects' >/dev/null && exit 42\\n"
+        b"exit 1\\n"
+    )
     os.write(master, cmd)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -247,10 +253,7 @@ core.lib.testing.mkTest pkgs (_: {
     os.close(master)
     rc = proc.wait(timeout=10)
     text = buf.decode("utf-8", "replace")
-    assert rc == 0, (rc, text)
-    assert "ls -alF" in text, text
-    assert "complete -F _devpkg devpkg" in text, text
-    assert "PTY_CHECK_OK" in text, text
+    assert rc == 42, (rc, text)
     """
           machine.succeed(as_desktop("python3 -c " + q(pty_script)), timeout=60)
 

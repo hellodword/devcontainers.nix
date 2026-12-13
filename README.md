@@ -30,6 +30,8 @@ Minimal `.devcontainer/devcontainer.json` for standard `/workspaces/<repo>` proj
 
 The image `devcontainer.metadata` label configures `remoteUser = "vscode"`, `init = true`, `overrideCommand = true`, read-only `.devcontainer` bind protection, offline VS Code extension projection (`postCreate`), and Wayland / local Nix cache refresh (`postStart`).
 
+Use the image's single-user Nix defaults for local builds. The host controls nested namespaces, KVM access, signing agents and DNS. See [Choosing where to run development checks](docs/security-and-sharing.md#choosing-where-to-run-development-checks) for Chromium, VM tests, Git signing and applications that require real public IP addresses.
+
 ## Local Build, Load, Cache Contract, and Verification
 
 Build the OCI Image Layout (`index.json` containing the `latest` manifest):

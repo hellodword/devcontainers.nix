@@ -43,6 +43,32 @@ In Linux VFS, bind-mounting a file or directory onto a target path requires an e
 
 ---
 
+## Choosing where to run development checks
+
+### Chromium
+
+Wayland forwarding handles display access. Chromium also needs a working sandbox. Check whether `unshare --user --map-root-user true` succeeds as the development user. Runtime policy can deny namespace creation even when the host kernel supports it. The alternative SUID helper needs root ownership, mode `4755` and permission to gain privileges. The image ships no setuid binaries, and `no-new-privileges` blocks that mechanism.
+
+Run sandbox-dependent checks in a guest prepared for the browser. If a project explicitly allows `--no-sandbox` for an isolated development test, use only trusted synthetic inputs and record that limitation. Keep the real browser and exercise its normal sandbox for acceptance.
+
+### Nix and KVM
+
+Run `nix build --no-link .#oci` with the [single-user configuration](gui-and-cache.md#four-tier-nix-cache-architecture). Check `nix config show sandbox` if a build fails while creating a nested namespace. Forcing sandboxing inside a restricted container can fail before the builder starts. Use a sandbox-capable builder when that isolation is required.
+
+Local VM tests need a usable `/dev/kvm` on the machine running QEMU. Check read and write access there. Without local KVM, run `nix run .#verify -- --skip-vms` locally and submit the locked `vm-containers` and `vm-editor` checks to a KVM executor through VM Test MCP. Both tests require acceleration and each configures 4 vCPUs, 8 GiB RAM and a 16 GiB disk. Allow additional space for the Nix store and test outputs.
+
+### Git signing
+
+Inspect the effective settings inside the checkout with `git config --show-origin --show-scope --get-regexp '^(commit\.gpgsign|user\.signingkey|gpg\..*)$'`. A mounted repository can enable signing through `.git/config` while the selected signing program, key or agent is unavailable in the container. Check the configured backend, for example `gpg --list-secret-keys` for OpenPGP or `ssh-add -l` for an SSH agent. Keep private keys out of the image. Where local policy permits an unsigned commit, `git commit --no-gpg-sign` applies to that invocation and leaves repository settings intact.
+
+### Host DNS and FakeIP
+
+Hosts using FakeIP can return addresses in `198.18.0.0/15` and transparently proxy connections to the original destination. Compare `getent ahostsv4 NAME` with an actual application request by name. Applications that reject non-public destinations may stop before connecting.
+
+For those applications, create a separate VM Test MCP lab with `lab_create(egress="host-real", …)` on a host with the real-address DNS listener. This preserves host DNS routing and logging while returning real addresses for destination checks. Keep the application's address restrictions enabled. The default `host` mode follows host resolution, including FakeIP. The mode is fixed at creation. Use `network_set(internet=false, …)` or `network_set(internet=true, …)` to suspend or resume public access while retaining the LAN and published endpoints.
+
+---
+
 ## Declarative Cache Contract (`data/cache-layout.json`)
 
 `devcontainers.nix` keeps `/home/vscode/.cache` container-private so cross-project bytecode and typecheck caches, executable shims, and single-container SQLite databases never mix across containers. It declares per-tool cache pools, mount targets, and rules for concurrency and reclamation in [`data/cache-layout.json`](../data/cache-layout.json).
