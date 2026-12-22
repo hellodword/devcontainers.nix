@@ -119,7 +119,15 @@ let
         report_file: Path,
         *,
         timeout: int = 120,
-    ) -> str:
+    ) -> dict:
+        def failure(message: str) -> AssertionError:
+            if error_file.exists():
+                detail = error_file.read_text(encoding="utf-8", errors="replace")[-2048:].strip()
+                detail = detail.removesuffix(message).rstrip()
+                if detail:
+                    message = "\n".join(detail.splitlines()[-12:] + [message])
+            return AssertionError(message)
+
         for path in (started_file, error_file, report_file):
             path.unlink(missing_ok=True)
         page.keyboard.press("Control+Shift+Backquote")
@@ -127,9 +135,26 @@ let
         page.get_by_role("textbox", name=term_regex).last.wait_for(timeout=60000)
         deadline = time.monotonic() + timeout
         next_send = 0.0
-        while time.monotonic() < deadline:
+        while True:
             if report_file.exists():
-                return report_file.read_text(encoding="utf-8")
+                try:
+                    report = json.loads(report_file.read_text(encoding="utf-8"))
+                except ValueError as exc:
+                    raise failure(f"Invalid terminal report: {exc}") from exc
+                if isinstance(report, dict):
+                    if (
+                        report.get("status") == "ok"
+                        and {"user", "uid", "cwd"} <= report.keys()
+                        and isinstance(report.get("guiStatus"), dict)
+                    ):
+                        return report
+                    if report.get("status") == "failed":
+                        check, code = report.get("check"), report.get("exitCode")
+                        if isinstance(check, str) and check and type(code) is int and 1 <= code <= 255:
+                            raise failure(f"Terminal check {check} failed (exit {code})")
+                raise failure("Invalid terminal report format")
+            if time.monotonic() >= deadline:
+                break
             if not started_file.exists() and time.monotonic() >= next_send:
                 box = page.get_by_role("textbox", name=term_regex).last
                 box.focus()
@@ -137,10 +162,10 @@ let
                 page.keyboard.type(f"\n{command}\n", delay=15)
                 next_send = time.monotonic() + 5.0
             time.sleep(0.5)
-        err_txt = error_file.read_text(encoding="utf-8", errors="replace") if error_file.exists() else ""
-        raise AssertionError(
-            f"Timed out waiting for {report_file} (started={started_file.exists()}, err={err_txt!r})"
-        )
+        if not started_file.exists():
+            raise failure(f"Terminal verification did not start within {timeout}s")
+        check = started_file.read_text(encoding="utf-8", errors="replace").strip()
+        raise failure(f"Terminal verification started but did not finish within {timeout}s (last check: {check})")
 
 
     def main() -> int:
@@ -203,7 +228,7 @@ let
                 started_path = workspace / ".terminal-started"
                 error_path = workspace / ".terminal-error.log"
                 report_path = workspace / ".terminal-report.json"
-                raw_report = execute_in_integrated_terminal(
+                report = execute_in_integrated_terminal(
                     page,
                     "bash /tmp/verify-in-terminal.sh",
                     started_path,
@@ -211,7 +236,6 @@ let
                     report_path,
                     timeout=120,
                 )
-                report = json.loads(raw_report)
                 report["containerId"] = container_id
                 report["lifecycleTasks"] = tasks_state
 
@@ -235,46 +259,92 @@ let
 
   terminalVerifySh = pkgs.writeText "verify-in-terminal.sh" ''
     set -euo pipefail
-    touch /workspaces/workspace/.terminal-started
-    exec 2>/workspaces/workspace/.terminal-error.log
+    started=/workspaces/workspace/.terminal-started
+    report=/workspaces/workspace/.terminal-report.json
+    check=setup
+    detail=
 
+    # Check names are fixed JSON-safe literals. Reporting must work even if Python or jq failed.
+    on_exit() {
+      local rc=$?
+      if (( rc != 0 )); then
+        printf '%s\nTerminal check %s failed (exit %d)\n' "$detail" "$check" "$rc" >&2
+        if printf '{"status":"failed","check":"%s","exitCode":%d}\n' "$check" "$rc" > "$report.tmp"; then
+          mv -f "$report.tmp" "$report" || exit "$rc"
+        fi
+      fi
+      exit "$rc"
+    }
+    trap on_exit EXIT
+    exec >/workspaces/workspace/.terminal-error.log 2>&1
+
+    start_check() {
+      check=$1
+      detail="''${2:-}"
+      printf '%s\n' "$check" > "$started.tmp"
+      mv -f "$started.tmp" "$started"
+    }
+
+    expect_equal() {
+      if [[ "$1" != "$2" ]]; then
+        printf 'expected=%q actual=%q\n' "$1" "$2" >&2
+        exit 1
+      fi
+    }
+
+    start_check identity.user
     user_name="$(id -un)"
+    expect_equal vscode "$user_name"
+    start_check identity.uid
     uid_num="$(id -u)"
+    expect_equal 1000 "$uid_num"
+    start_check identity.gid
     gid_num="$(id -g)"
+    expect_equal 1000 "$gid_num"
+    start_check workspace.cwd
     cwd_path="$PWD"
-
-    test "$user_name" = "vscode"
-    test "$uid_num" = "1000"
-    test "$gid_num" = "1000"
-    test "$cwd_path" = "/workspaces/workspace"
+    expect_equal /workspaces/workspace "$cwd_path"
 
     # .devcontainer must be mounted read-only.
+    start_check workspace.devcontainer-read-only
     if touch /workspaces/workspace/.devcontainer/ro-write-probe 2>/dev/null; then
-      echo ".devcontainer mount is unexpectedly writable" >&2
+      echo ".devcontainer expected=read-only actual=writable" >&2
       exit 1
     fi
 
     # Outbound network must be completely unreachable.
+    start_check network.external-ip
     if curl -sS --connect-timeout 2 http://1.1.1.1 >/dev/null 2>&1; then
-      echo "External IP unexpectedly reachable" >&2
+      echo "http://1.1.1.1 expected=unreachable actual=reachable" >&2
       exit 1
     fi
+    start_check network.marketplace
     if curl -sS --connect-timeout 2 https://marketplace.visualstudio.com >/dev/null 2>&1; then
-      echo "External DNS/HTTPS unexpectedly reachable" >&2
+      echo "https://marketplace.visualstudio.com expected=unreachable actual=reachable" >&2
       exit 1
     fi
 
     # Machine settings.json must be mode 0444 read-only and match expected keys.
     settings_file="/home/vscode/.vscode-server/data/Machine/settings.json"
+    start_check settings.file "expected regular file: $settings_file"
     test -f "$settings_file"
-    test "$(stat -c '%a' "$settings_file")" = "444"
+    start_check settings.mode
+    settings_mode="$(stat -c '%a' "$settings_file")"
+    expect_equal 444 "$settings_mode"
+    start_check settings.read-only
     if touch "$settings_file" 2>/dev/null; then
-      echo "Machine/settings.json is unexpectedly writable" >&2
+      echo "$settings_file expected=read-only actual=writable" >&2
       exit 1
     fi
-    jq -e '."rust-analyzer.server.path" == "/usr/bin/rust-analyzer" and ."nix.serverPath" == "/usr/bin/nixd"' "$settings_file" >/dev/null
+    start_check settings.paths
+    jq -e '
+      def matches($key; $expected):
+        .[$key] == $expected or error("\($key) expected=\($expected) actual=\(.[$key])");
+      matches("rust-analyzer.server.path"; "/usr/bin/rust-analyzer") and matches("nix.serverPath"; "/usr/bin/nixd")
+    ' "$settings_file" >/dev/null
 
     # All pre-installed offline extensions must be projected into VS Code server extension roots.
+    start_check extensions.projection
     ext_count="$(python3 -c '
     import json, pathlib, sys
     expected = json.loads(sys.argv[1])
@@ -288,32 +358,46 @@ let
             src = pathlib.Path(store_dir)
             dest = target / src.name
             assert dest.is_symlink(), f"Missing projected symlink: {dest}"
-            assert dest.resolve() == src.resolve(), f"Unexpected target for {dest}"
+            assert dest.resolve() == src.resolve(), f"{dest} expected={src.resolve()} actual={dest.resolve()}"
             assert (dest / "package.json").is_file(), f"Missing package.json in {dest}"
     print(len(expected))
     ' ${pkgs.lib.escapeShellArg (builtins.toJSON images.editor.extensionStorePaths)})"
 
     # Representative built-in language tools.
+    start_check rust-analyzer.version
     ra_ver="$(rust-analyzer --version)"
+    start_check rustc.version
     rustc_ver="$(rustc --version)"
+    start_check rustc.nightly "expected=nightly actual=$rustc_ver"
     printf '%s\n' "$rustc_ver" | grep -Fiq nightly
-    ruff check /workspaces/workspace/app.py >/dev/null
+    start_check ruff.check
+    ruff check /workspaces/workspace/app.py
+    start_check nixfmt.check
     nixfmt --check /workspaces/workspace/sample.nix
+    start_check go.version
     go_ver="$(go version)"
+    start_check tsc.version
     tsc_ver="$(tsc --version)"
 
     # Native Wayland forwarding status and host Sway protocol inspection.
+    start_check wayland.status
     gui_status="$(devcontainer-gui-env status)"
+    start_check wayland.backend "expected=backend=wayland actual=$gui_status"
     printf '%s\n' "$gui_status" | grep -Fq "backend=wayland"
+    start_check wayland.socket "expected=wayland_socket_valid=1 actual=$gui_status"
     printf '%s\n' "$gui_status" | grep -Fq "wayland_socket_valid=1"
 
+    start_check wayland.info
     wl_info="$(wayland-info)"
+    start_check wayland.wl_compositor
     printf '%s\n' "$wl_info" | grep -Fq "wl_compositor"
+    start_check wayland.xdg_wm_base
     printf '%s\n' "$wl_info" | grep -Fq "xdg_wm_base"
 
+    start_check report.write
     python3 - \
       "$user_name" "$uid_num" "$gid_num" "$cwd_path" "$ext_count" \
-      "$ra_ver" "$rustc_ver" "$go_ver" "$tsc_ver" "$gui_status" <<'PY' > /workspaces/workspace/.terminal-report.json.tmp
+      "$ra_ver" "$rustc_ver" "$go_ver" "$tsc_ver" "$gui_status" <<'PY' > "$report.tmp"
     import json, sys
     (
         user_name,
@@ -341,7 +425,7 @@ let
         "guiStatus": dict(line.split("=", 1) for line in gui_status.splitlines() if "=" in line),
     }, indent=2))
     PY
-    mv -f /workspaces/workspace/.terminal-report.json.tmp /workspaces/workspace/.terminal-report.json
+    mv -f "$report.tmp" "$report"
   '';
 
   mountStoreClosurePy = pkgs.writeText "mount-store-closure-ro.py" ''
@@ -594,11 +678,16 @@ core.lib.testing.mkTest pkgs (
       def as_desktop(cmd: str) -> str:
           return "su - desktop -c " + q(cmd)
 
+      session_log = "/home/desktop/editor-state/session.log"
+      terminal_files = (
+          "/home/desktop/workspace/.terminal-error.log /home/desktop/workspace/.terminal-started "
+          "/home/desktop/workspace/.terminal-report.json"
+      )
       captures = [
           (machine, "docker", "journalctl -u docker --no-pager -n 200"),
           (machine, "greetd", "journalctl -u greetd --no-pager -n 120"),
           (machine, "user-journal", "journalctl _UID=1000 --no-pager -n 200"),
-          (machine, "session-log", "cat /home/desktop/editor-state/session.log || true"),
+          (machine, "session-log", f"tail -n +1 {session_log} {terminal_files} 2>/dev/null || true"),
           (machine, "vscode-log", "cat /home/desktop/editor-state/artifacts/vscode.log || true"),
           (machine, "vscode-aria", "cat /home/desktop/editor-state/artifacts/vscode-accessibility.txt || true"),
           (
@@ -750,7 +839,7 @@ core.lib.testing.mkTest pkgs (
                       "systemctl --user show -p ActiveState -p Result vscode-editor-e2e.service"
                   )
                   if "Result=exit-code" in state_u or "ActiveState=failed" in state_u:
-                      log_text = machine.succeed("cat /home/desktop/editor-state/session.log || true")
+                      log_text = machine.succeed(f"tail -n 14 {session_log} | tail -c 4096 || true")
                       raise AssertionError(f"vscode-editor-e2e failed early:\n{state_u}\n{log_text}")
 
                   rc_ready, _ = machine.execute("test -f /home/desktop/editor-state/session-ready.json")
@@ -758,7 +847,9 @@ core.lib.testing.mkTest pkgs (
                       break
                   time.sleep(1.0)
               else:
-                  log_text = machine.succeed("cat /home/desktop/editor-state/session.log || true")
+                  log_text = machine.succeed(
+                      f"cat {session_log} {terminal_files} 2>/dev/null | tail -n 14 | tail -c 4096 || true"
+                  )
                   raise AssertionError(f"Timed out waiting for VS Code integrated terminal report:\n{log_text}")
 
               report = json.loads(machine.succeed("cat /home/desktop/editor-state/session-ready.json"))
