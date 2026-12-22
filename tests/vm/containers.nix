@@ -360,20 +360,23 @@ core.lib.testing.mkTest pkgs (_: {
               machine.wait_until_succeeds("curl -fsS http://172.17.0.1:37515/ >/dev/null", timeout=15)
               machine.wait_until_succeeds("curl -fsS http://172.17.0.1:37516/ >/dev/null", timeout=15)
 
-              default_out = machine.succeed(
+              default_rc, default_out = machine.execute(
                   as_desktop(
-                      f"err_file=$(mktemp) && "
-                      f"out=$(docker run --rm {IMAGE_REF} bash -euo pipefail -c "
+                      "err_file=$(mktemp) || exit $?; "
+                      "trap 'rm -f \"$err_file\"' EXIT; "
+                      f"docker run --rm {IMAGE_REF} bash -euo pipefail -c "
                       + q(
-                          "test ! -e /home/vscode/.local/state/devcontainer/nix-local-cache.conf && "
+                          "conf=/home/vscode/.local/state/devcontainer/nix-local-cache.conf; "
+                          'test ! -e "$conf" || { echo "Unexpected default cache file: $conf" >&2; exit 1; }; '
                           "nix config show substituters"
                       )
-                      + " 2>\"$err_file\") && "
-                      "err=$(cat \"$err_file\") && rm -f \"$err_file\" && "
-                      "test -z \"$err\" && printf '%s\\n' \"$out\""
-                  ),
+                      + ' 2>"$err_file" || { rc=$?; cat "$err_file"; exit "$rc"; }; '
+                      'err=$(cat "$err_file") || exit $?; '
+                      'test -z "$err" || { echo "Unexpected stderr from successful docker run: $err"; exit 1; }'
+                  ) + " 2>&1",
                   timeout=60,
               )
+              assert default_rc == 0, f"Default cache check failed (exit {default_rc}): {default_out!r}"
               assert "172.17.0.1:37515" not in default_out, f"Unexpected local cache without explicit env: {default_out!r}"
               assert "172.17.0.1:37516" not in default_out, f"Unexpected host store cache without explicit env: {default_out!r}"
 
