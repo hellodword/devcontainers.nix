@@ -369,7 +369,7 @@ let
     start_check rustc.version
     rustc_ver="$(rustc --version)"
     start_check rustc.nightly "expected=nightly actual=$rustc_ver"
-    printf '%s\n' "$rustc_ver" | grep -Fiq nightly
+    grep -Fiq nightly <<<"$rustc_ver"
     start_check ruff.check
     ruff check /workspaces/workspace/app.py
     start_check nixfmt.check
@@ -383,16 +383,16 @@ let
     start_check wayland.status
     gui_status="$(devcontainer-gui-env status)"
     start_check wayland.backend "expected=backend=wayland actual=$gui_status"
-    printf '%s\n' "$gui_status" | grep -Fq "backend=wayland"
+    grep -Fq "backend=wayland" <<<"$gui_status"
     start_check wayland.socket "expected=wayland_socket_valid=1 actual=$gui_status"
-    printf '%s\n' "$gui_status" | grep -Fq "wayland_socket_valid=1"
+    grep -Fq "wayland_socket_valid=1" <<<"$gui_status"
 
     start_check wayland.info
     wl_info="$(wayland-info)"
     start_check wayland.wl_compositor
-    printf '%s\n' "$wl_info" | grep -Fq "wl_compositor"
+    grep -Fq "wl_compositor" <<<"$wl_info"
     start_check wayland.xdg_wm_base
-    printf '%s\n' "$wl_info" | grep -Fq "xdg_wm_base"
+    grep -Fq "xdg_wm_base" <<<"$wl_info"
 
     start_check report.write
     python3 - \
