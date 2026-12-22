@@ -47,37 +47,42 @@ let
     def wait_for_lifecycle_tasks(container_id: str, timeout: int = 180) -> dict:
         deadline = time.monotonic() + timeout
         last = {}
-        last_err = ""
+        reason = "no status received"
         while time.monotonic() < deadline:
-            res = subprocess.run(
-                ["docker", "exec", container_id, "devcontainer-task-runner", "status"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=20,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                last = dict(
-                    line.split("\t", 1)
-                    for line in res.stdout.strip().splitlines()
-                    if "\t" in line
+            try:
+                res = subprocess.run(
+                    ["docker", "exec", container_id, "devcontainer-task-runner", "status"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=20,
                 )
-                if last.get("postCreate") == "done" and last.get("postStart") == "done":
+                phases = dict(line.split("\t", 1) for line in res.stdout.splitlines())
+                if not {"postCreate", "postStart"} <= phases.keys():
+                    raise ValueError(f"incomplete lifecycle status: {res.stdout[:256]!r}")
+                last = phases
+                if "failed" in phases.values():
+                    reason = "phase failed"
+                elif phases["postCreate"] != "done" or phases["postStart"] != "done":
+                    reason = "phases unfinished"
+                else:
                     runner_chk = subprocess.run(
                         ["docker", "exec", container_id, "pgrep", "-f", "devcontainer-task-runner"],
                         capture_output=True,
+                        text=True,
                         check=False,
                         timeout=10,
                     )
-                    if runner_chk.returncode != 0:
+                    if runner_chk.returncode == 1 and not runner_chk.stderr.strip():
                         time.sleep(1.5)
                         return last
-            else:
-                last_err = res.stderr.strip()
+                    runner_chk.check_returncode()
+                    reason = f"runner process did not exit (PIDs={runner_chk.stdout.strip()[:128]!r})"
+            except (subprocess.SubprocessError, OSError, ValueError) as exc:
+                stderr = (getattr(exc, "stderr", None) or "")[-256:]
+                reason = f"status query failed: {exc} (stderr={stderr!r})"
             time.sleep(1.0)
-        raise AssertionError(
-            f"Lifecycle phases did not finish cleanly within {timeout}s: {last!r} (stderr={last_err!r})"
-        )
+        raise AssertionError(f"Lifecycle timeout after {timeout}s: {reason}, last status={last!r}")
 
 
     def kill_existing_terminals(page) -> None:
@@ -187,6 +192,12 @@ let
         )
 
         session_state = {}
+
+        def on_phase(name, **details):
+            session_state.update(details, phase=name)
+            if name not in ("closing", "closed"):
+                print(f"VS Code phase: {name}", flush=True)
+
         with sync_playwright() as playwright:
             with vscode_electron_session(
                 playwright,
@@ -209,15 +220,19 @@ let
                 artifacts_dir=artifacts_dir,
                 name="vscode",
                 state_dict=session_state,
+                on_phase=on_phase,
             ) as page:
                 page.locator(".monaco-workbench").wait_for(timeout=60000)
+                on_phase("reopen")
                 container_id = reopen_in_devcontainer(
                     page,
                     workspace,
                     expected_host_label="Dev Container",
                     timeout=300,
                 )
+                on_phase("lifecycle")
                 tasks_state = wait_for_lifecycle_tasks(container_id, timeout=180)
+                on_phase("terminal")
                 subprocess.run(
                     ["docker", "cp", str(verify_script), f"{container_id}:/tmp/verify-in-terminal.sh"],
                     check=True,
@@ -683,11 +698,14 @@ core.lib.testing.mkTest pkgs (
           "/home/desktop/workspace/.terminal-error.log /home/desktop/workspace/.terminal-started "
           "/home/desktop/workspace/.terminal-report.json"
       )
+      foot_log = "/home/desktop/workspace/.foot.log"
+      foot_tail = f"tail -n 10 {foot_log} 2>/dev/null | tail -c 2048 || true"
       captures = [
           (machine, "docker", "journalctl -u docker --no-pager -n 200"),
           (machine, "greetd", "journalctl -u greetd --no-pager -n 120"),
           (machine, "user-journal", "journalctl _UID=1000 --no-pager -n 200"),
           (machine, "session-log", f"tail -n +1 {session_log} {terminal_files} 2>/dev/null || true"),
+          (machine, "foot-log", foot_tail),
           (machine, "vscode-log", "cat /home/desktop/editor-state/artifacts/vscode.log || true"),
           (machine, "vscode-aria", "cat /home/desktop/editor-state/artifacts/vscode-accessibility.txt || true"),
           (
@@ -833,24 +851,41 @@ core.lib.testing.mkTest pkgs (
               )
 
               deadline = time.monotonic() + 360
-              while time.monotonic() < deadline:
-                  _, state_u = machine.execute(
+              observed_start = False
+              while True:
+                  rc_state, state_u = machine.execute(
                       "runuser -u desktop -- env XDG_RUNTIME_DIR=/run/user/1000 "
-                      "systemctl --user show -p ActiveState -p Result vscode-editor-e2e.service"
+                      "systemctl --user show -p ActiveState -p Result -p ExecMainPID -p ExecMainStatus "
+                      "vscode-editor-e2e.service 2>&1"
                   )
-                  if "Result=exit-code" in state_u or "ActiveState=failed" in state_u:
-                      log_text = machine.succeed(f"tail -n 14 {session_log} | tail -c 4096 || true")
-                      raise AssertionError(f"vscode-editor-e2e failed early:\n{state_u}\n{log_text}")
-
-                  rc_ready, _ = machine.execute("test -f /home/desktop/editor-state/session-ready.json")
-                  if rc_ready == 0:
+                  state = dict(line.split("=", 1) for line in state_u.splitlines() if "=" in line) if rc_state == 0 else {}
+                  active = state.get("ActiveState")
+                  if active in ("active", "deactivating") or state.get("ExecMainPID") not in (None, "", "0"):
+                      observed_start = True
+                  failed = active == "failed" or state.get("Result") not in (None, "", "success")
+                  ready = machine.execute("test -f /home/desktop/editor-state/session-ready.json")[0] == 0
+                  if failed:
+                      reason = "failed early"
+                  elif ready:
                       break
-                  time.sleep(1.0)
-              else:
+                  elif active == "inactive" and observed_start:
+                      reason = "exited without session-ready.json"
+                  elif time.monotonic() < deadline:
+                      time.sleep(1.0)
+                      continue
+                  elif not active:
+                      reason = f"systemd query failed (exit {rc_state})"
+                  elif not observed_start:
+                      reason = "startup not observed within 360s"
+                  else:
+                      reason = "timed out waiting for session-ready.json after 360s"
+                  logs = session_log if failed else f"{session_log} {terminal_files}"
                   log_text = machine.succeed(
-                      f"cat {session_log} {terminal_files} 2>/dev/null | tail -n 14 | tail -c 4096 || true"
+                      f"grep '^VS Code phase: ' {session_log} 2>/dev/null | tail -n 1 || true; "
+                      f"cat {logs} 2>/dev/null | tail -n 14 | tail -c 4096 || true"
                   )
-                  raise AssertionError(f"Timed out waiting for VS Code integrated terminal report:\n{log_text}")
+                  state_summary = " ".join(state_u.split())[:384]
+                  raise AssertionError(f"vscode-editor-e2e {reason} ({state_summary})\n{log_text}")
 
               report = json.loads(machine.succeed("cat /home/desktop/editor-state/session-ready.json"))
               assert report["status"] == "ok", report
@@ -881,16 +916,21 @@ core.lib.testing.mkTest pkgs (
 
               # Launch native Wayland foot client inside the running Dev Container.
               foot_inner = (
+                  "exec >/workspaces/workspace/.foot.log 2>&1; "
+                  "trap 'printf \"\\nfoot exit=%d\\n\" \"$?\"' EXIT; "
+                  "echo 'starting foot'; "
                   ". /run/user/1000/devcontainer-gui-env.sh && "
-                  f"exec {q(FOOT_PKG)}/bin/foot sh -c "
+                  f"{q(FOOT_PKG)}/bin/foot sh -c "
                   + q(
                       "printf '=== Native Wayland foot inside :latest Dev Container ===\\n'; "
                       "id; pwd; devcontainer-gui-env status; echo; wayland-info | head -n 16; sleep 300"
                   )
               )
-              machine.succeed(
-                  as_desktop(f"docker exec -d {q(cid)} bash -lc {q(foot_inner)}")
+              launch_rc, launch_output = machine.execute(
+                  as_desktop(f"docker exec -d {q(cid)} bash -lc {q(foot_inner)}") + " 2>&1"
               )
+              if launch_rc != 0:
+                  raise AssertionError(f"docker exec -d failed to launch foot (exit {launch_rc}): {launch_output[-512:]!r}")
 
               # Assert on host Sway compositor tree that app_id == "foot" is created, visible, and focused.
               sway_query = (
@@ -898,8 +938,20 @@ core.lib.testing.mkTest pkgs (
                   "[.. | objects | select(.app_id? == \"foot\" and .visible? == true and .focused? == true)] | length >= 1"
                   "'"
               )
-              machine.wait_until_succeeds(desktop.session_command(sway_query), timeout=60)
+              try:
+                  observed = machine.wait_until_succeeds(
+                      f"grep '^foot exit=' {foot_log} 2>/dev/null || " + desktop.session_command(sway_query),
+                      timeout=60,
+                  )
+              except AssertionError as exc:
+                  evidence = machine.succeed(foot_tail)
+                  if not evidence:
+                      raise AssertionError("foot window not ready within 60s, no launcher log observed") from exc
+                  raise AssertionError(f"foot window not visible and focused within 60s:\n{evidence}") from exc
               time.sleep(1.5)
+              evidence = machine.succeed(foot_tail)
+              if "foot exit=" in observed or "foot exit=" in evidence:
+                  raise AssertionError(f"foot exited before screenshot:\n{evidence or observed}")
 
               sway_tree = machine.succeed(desktop.session_command("swaymsg -t get_tree"))
               (Path(machine.out_dir) / "sway-tree.json").write_text(sway_tree, encoding="utf-8")
