@@ -587,29 +587,40 @@ core.lib.testing.mkTest pkgs (
 
               deadline = time.monotonic() + 360
               observed_start = False
+              rc_state, state_u = -1, ""
+              state_summary = ""
               while True:
-                  rc_state, state_u = machine.execute(
-                      "runuser -u desktop -- env XDG_RUNTIME_DIR=/run/user/1000 "
-                      "systemctl --user show -p ActiveState -p Result -p ExecMainPID -p ExecMainStatus "
-                      "vscode-editor-e2e.service 2>&1"
-                  )
+                  remaining = deadline - time.monotonic()
+                  if remaining > 0:
+                      rc_state, state_u = machine.execute(
+                          "runuser -u desktop -- env XDG_RUNTIME_DIR=/run/user/1000 "
+                          "systemctl --user show -p ActiveState -p Result -p ExecMainPID -p ExecMainStatus "
+                          "vscode-editor-e2e.service 2>&1",
+                          timeout=remaining,
+                      )
                   state = dict(line.split("=", 1) for line in state_u.splitlines() if "=" in line) if rc_state == 0 else {}
                   active = state.get("ActiveState")
+                  if active:
+                      state_summary = " ".join(state_u.split())[:384]
                   if active in ("active", "deactivating") or state.get("ExecMainPID") not in (None, "", "0"):
                       observed_start = True
                   failed = active == "failed" or state.get("Result") not in (None, "", "success")
-                  ready = machine.execute("test -f /home/desktop/editor-state/session-ready.json")[0] == 0
+                  remaining = deadline - time.monotonic()
+                  ready = False
+                  if not failed and remaining > 0:
+                      ready = machine.execute("test -f /home/desktop/editor-state/session-ready.json", timeout=remaining)[0] == 0
+                      remaining = deadline - time.monotonic()
                   if failed:
                       reason = "failed early"
-                  elif ready:
+                  elif ready and remaining >= 0:
                       break
-                  elif active == "inactive" and observed_start:
+                  elif active == "inactive" and observed_start and remaining >= 0:
                       reason = "exited without session-ready.json"
-                  elif time.monotonic() < deadline:
-                      time.sleep(1.0)
+                  elif remaining > 0:
+                      time.sleep(min(1.0, remaining))
                       continue
                   elif not active:
-                      reason = f"systemd query failed (exit {rc_state})"
+                      reason = f"systemd query failed (exit {rc_state}): {state_u.strip()[-384:]}"
                   elif not observed_start:
                       reason = "startup not observed within 360s"
                   else:
@@ -619,7 +630,6 @@ core.lib.testing.mkTest pkgs (
                       f"grep '^VS Code phase: ' {session_log} 2>/dev/null | tail -n 1 || true; "
                       f"cat {logs} 2>/dev/null | tail -n 14 | tail -c 4096 || true"
                   )
-                  state_summary = " ".join(state_u.split())[:384]
                   raise AssertionError(f"vscode-editor-e2e {reason} ({state_summary})\n{log_text}")
 
               report = json.loads(machine.succeed("cat /home/desktop/editor-state/session-ready.json"))

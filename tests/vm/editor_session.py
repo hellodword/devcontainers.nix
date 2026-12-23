@@ -48,11 +48,15 @@ def lifecycle_status(container_id: str) -> dict[str, str]:
     return phases
 
 
-def lifecycle_blocker(container_id: str, phases: dict[str, str]) -> str | None:
+def phase_blocker(phases: dict[str, str]) -> str | None:
     if "failed" in phases.values():
         return "phase failed"
     if phases["postCreate"] != "done" or phases["postStart"] != "done":
         return "phases unfinished"
+    return None
+
+
+def runner_blocker(container_id: str) -> str | None:
     runner = subprocess.run(
         ["docker", "exec", container_id, "pgrep", "-f", "devcontainer-task-runner"],
         capture_output=True,
@@ -75,12 +79,16 @@ def wait_for_lifecycle_tasks(container_id: str, timeout: int = 180) -> dict[str,
     while confirming or time.monotonic() < deadline:
         try:
             last = lifecycle_status(container_id)
-            reason = lifecycle_blocker(container_id, last)
+            reason = phase_blocker(last) or runner_blocker(container_id)
+            if confirming and reason is None:
+                # The runner can publish a failure between the status read and exit.
+                last = lifecycle_status(container_id)
+                reason = phase_blocker(last)
+                if reason is None:
+                    return last
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             stderr = (getattr(exc, "stderr", None) or "")[-256:]
             reason = f"status query failed: {exc} (stderr={stderr!r})"
-        if confirming and reason is None:
-            return last
         confirming = reason is None
         time.sleep(1.5 if confirming else 1.0)
     raise AssertionError(

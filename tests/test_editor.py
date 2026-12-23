@@ -84,6 +84,23 @@ class EditorTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "runner process did not exit.*123"):
             self.lifecycle(DONE, runners=(EXITED, running))
 
+    def test_runner_writes_failure_before_exiting_during_confirmation(self):
+        status = DONE
+
+        def docker(command, **kwargs):
+            nonlocal status
+            if command[3] == "pgrep":
+                if self.clock.now >= 1.5:
+                    status = "postCreate\tdone\npostStart\tfailed\n"
+                return EXITED
+            return subprocess.CompletedProcess(command, 0, status, "")
+
+        with (
+            patch.object(subprocess, "run", docker),
+            self.assertRaisesRegex(AssertionError, "phase failed.*postStart.*failed"),
+        ):
+            editor.wait_for_lifecycle_tasks("container", timeout=5)
+
     def test_pgrep_error_is_not_a_clean_exit(self):
         error = subprocess.CompletedProcess(["pgrep"], 1, "", "cannot read proc")
         with self.assertRaisesRegex(
