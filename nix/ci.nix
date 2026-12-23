@@ -28,6 +28,7 @@ mkProject {
         toolchains
         runtime-cache
         publish
+        editor
         ;
       oci = self.packages.${system}.oci;
       publish-cli = publishAppPkg;

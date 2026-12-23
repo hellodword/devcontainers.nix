@@ -57,7 +57,7 @@ pkgs.runCommand "devcontainers-lint"
   ''
     cd ${source}
     actionlint .github/workflows/*.yml
-    ruff check --no-cache nix/split_layers.py scripts/*.py tests/*.py runtime/*/*.py
+    ruff check --no-cache nix/split_layers.py scripts/*.py tests/*.py tests/vm/*.py runtime/*/*.py
     shellcheck --shell=bash scripts/*.sh runtime/devcontainer-gui-env/main.sh
     touch "$out"
   ''

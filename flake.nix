@@ -329,6 +329,21 @@
                 --publish-bin ${publishAppPkg}/bin/publish-devcontainers
               touch "$out"
             '';
+        editor =
+          let
+            editorTestSrc = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./tests/vm/editor_session.py
+                ./tests/test_editor.py
+              ];
+            };
+          in
+          pkgs.runCommand "devcontainers-editor" { } ''
+            cd ${editorTestSrc}
+            ${pkgs.python3}/bin/python3 -sE -B -m unittest -v tests.test_editor
+            touch "$out"
+          '';
         vm-containers = import ./tests/vm/containers.nix {
           inherit
             pkgs
