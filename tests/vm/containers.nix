@@ -114,6 +114,7 @@ core.lib.testing.mkTest pkgs (_: {
     import json
     import runpy
     import shlex
+    import uuid
 
     runtime = runpy.run_path("${core.lib.testing.runtimePy}")
 
@@ -735,6 +736,8 @@ core.lib.testing.mkTest pkgs (_: {
               "out=$(nix build --impure --substitute --max-jobs 0 --print-out-paths --no-link --file /tmp/shared-drv.nix); "
               f'test "$(cat "$out")" = "{EXPECTED_PATHS["bash"]}-shared-ok"'
           )
+          cache_label = f"devcontainers.shared-cache={uuid.uuid4().hex}"
+          cache_run = f"docker run --rm --label {cache_label}"
           machine.succeed(
               "rm -rf /tmp/shared-nix-cache /tmp/shared-gomod /tmp/host-sentinel && "
               "mkdir -p /tmp/shared-nix-cache /tmp/shared-gomod/example.com/v1 /tmp/host-sentinel && "
@@ -746,19 +749,30 @@ core.lib.testing.mkTest pkgs (_: {
               "chmod 0555 /tmp/shared-gomod/example.com/v1"
           )
           try:
-              concurrent_writers = (
-                  f"docker run --rm --network none -v /tmp/shared-nix-cache:/var/cache/devcontainer-nix {IMAGE_REF} bash -c {q(shared_build_cmd)} & "
-                  "p1=$!; "
-                  f"docker run --rm --runtime=runsc --network none -v /tmp/shared-nix-cache:/var/cache/devcontainer-nix {IMAGE_REF} bash -c {q(shared_build_cmd)} & "
-                  "p2=$!; "
-                  "wait $p1 && wait $p2"
-              )
-              machine.succeed(as_desktop(concurrent_writers), timeout=240)
+              writer_args = f"--network none -v /tmp/shared-nix-cache:/var/cache/devcontainer-nix {IMAGE_REF} bash -c {q(shared_build_cmd)}"
+              concurrent_writers = f"""
+    set -eu
+    logs=$(mktemp -d)
+    trap 'rm -rf "$logs"' EXIT
+    {cache_run} {writer_args} >"$logs/runc" 2>&1 & p1=$!
+    {cache_run} --runtime=runsc {writer_args} >"$logs/runsc" 2>&1 & p2=$!
+    runc=0; runsc=0
+    wait "$p1" || runc=$?
+    wait "$p2" || runsc=$?
+    echo "Shared cache writers: runc=$runc runsc=$runsc"
+    if (( runc || runsc )); then
+      tail -c 4096 "$logs/runc" "$logs/runsc"
+      exit 1
+    fi
+    """
+              rc, output = machine.execute(as_desktop(concurrent_writers) + " 2>&1", timeout=240)
+              assert rc == 0, f"Shared cache writers failed (exit {rc}):\n{output}"
+              print(output.strip(), flush=True)
               machine.succeed("compgen -G '/tmp/shared-nix-cache/*.narinfo' >/dev/null && compgen -G '/tmp/shared-nix-cache/nar/*.nar.zst' >/dev/null")
 
               machine.succeed(
                   as_desktop(
-                      f"docker run --rm --network none -v /tmp/shared-nix-cache:/var/cache/devcontainer-nix:ro {IMAGE_REF} bash -c {q(shared_subst_cmd)}"
+                      f"{cache_run} --network none -v /tmp/shared-nix-cache:/var/cache/devcontainer-nix:ro {IMAGE_REF} bash -c {q(shared_subst_cmd)}"
                   ),
                   timeout=120,
               )
@@ -766,7 +780,7 @@ core.lib.testing.mkTest pkgs (_: {
               machine.succeed("touch -d '40 days ago' /tmp/shared-nix-cache/*.narinfo")
               prune_json = machine.succeed(
                   as_desktop(
-                      f"docker run --rm --network none "
+                      f"{cache_run} --network none "
                       f"-v /tmp/shared-nix-cache:/var/cache/devcontainer-nix "
                       f"-v /tmp/shared-gomod:/home/vscode/.cache/go/pkg/mod "
                       f"{IMAGE_REF} devcontainer-runtime prune-caches "
@@ -780,6 +794,14 @@ core.lib.testing.mkTest pkgs (_: {
               sentinel_text = machine.succeed("cat /tmp/host-sentinel/token").strip()
               assert sentinel_text == "HOST_SECRET_INTACT", sentinel_text
           finally:
-              machine.succeed("chmod -R u+w /tmp/shared-gomod 2>/dev/null || true; rm -rf /tmp/shared-nix-cache /tmp/shared-gomod /tmp/host-sentinel")
+              with runtime["cleanup_step"]("Cleaning up shared cache mounts"):
+                  list_cache = as_desktop(f"docker ps -aq --no-trunc --filter label={cache_label}")
+                  ids = machine.succeed(list_cache, timeout=30).split()
+                  if ids:
+                      # --rm can finish between listing and removal. Check what remains.
+                      rc, output = machine.execute(as_desktop("docker rm -f " + shlex.join(ids)) + " 2>&1", timeout=30)
+                      remaining = machine.succeed(list_cache, timeout=30).strip()
+                      assert not remaining, f"Shared cache containers still present: {remaining} (docker rm exit {rc}): {output}"
+                  machine.succeed("chmod -R u+w /tmp/shared-gomod 2>/dev/null || true; rm -rf /tmp/shared-nix-cache /tmp/shared-gomod /tmp/host-sentinel")
   '';
 })
