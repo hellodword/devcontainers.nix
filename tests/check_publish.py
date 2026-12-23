@@ -5,31 +5,25 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
+import re
 import shutil
-import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
-import urllib.error
-import urllib.request
+from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from compression import zstd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -133,25 +127,79 @@ def build_synthetic_oci_layout(
     return {"latest": str(m_desc["digest"])}
 
 
+def registry_messages(log_path: Path) -> Iterator[str]:
+    with log_path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                # Configuration errors can precede JSON logging.
+                msg = line.strip() if not line.lstrip().startswith("{") else None
+            else:
+                msg = entry.get("msg") if isinstance(entry, dict) else None
+            if not isinstance(msg, str) or not msg:
+                continue
+            yield re.sub(
+                r"(?is)(authorization|password|passwd|secret|token|\$2[aby]\$).*",
+                "[redacted]",
+                msg[:256],
+            )
+
+
+def wait_for_registry(
+    proc: subprocess.Popen, log_path: Path, expected_status: int
+) -> str:
+    deadline = time.monotonic() + 20
+    addr = None
+    last_probe = "no listening address"
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            reason = f"registry exited early ({proc.returncode})"
+            break
+        if addr is None:
+            for msg in registry_messages(log_path):
+                match = re.fullmatch(
+                    r"listening on (127\.0\.0\.1:([1-9][0-9]{0,4}))", msg
+                )
+                if match and int(match[2]) <= 65535:
+                    addr = match[1]
+                    break
+        if addr is not None:
+            try:
+                with closing(http.client.HTTPConnection(addr, timeout=1)) as conn:
+                    conn.request("GET", "/v2/")
+                    with conn.getresponse() as resp:
+                        if resp.status == expected_status:
+                            return addr
+                        last_probe = f"HTTP {resp.status}"
+            except (OSError, http.client.HTTPException) as exc:
+                last_probe = type(exc).__name__
+        time.sleep(0.1)
+    else:
+        reason = f"Timed out waiting for registry /v2/ to return {expected_status}"
+    tail = deque(registry_messages(log_path), maxlen=6)
+    raise RuntimeError(f"{reason} (last: {last_probe}): {list(tail)!r}")
+
+
 @contextmanager
 def local_oci_registry(work_dir: Path, *, htpasswd_line: str | None = None):
     registry_bin = shutil.which("registry")
     if not registry_bin:
         raise RuntimeError("Missing 'registry' binary (docker-distribution) in PATH")
-    port = find_free_port()
     storage_dir = work_dir / "registry-data"
     storage_dir.mkdir(parents=True, exist_ok=True)
     cfg_lines = [
         "version: 0.1",
         "log:",
-        "  level: warn",
+        "  level: info",
+        "  formatter: json",
         "storage:",
         "  filesystem:",
         f"    rootdirectory: {json.dumps(str(storage_dir))}",
         "  delete:",
         "    enabled: true",
         "http:",
-        f"  addr: 127.0.0.1:{port}",
+        "  addr: 127.0.0.1:0",
     ]
     if htpasswd_line is not None:
         htpasswd_path = work_dir / "htpasswd"
@@ -175,27 +223,9 @@ def local_oci_registry(work_dir: Path, *, htpasswd_line: str | None = None):
             stderr=log_handle,
         )
         try:
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    raise RuntimeError(
-                        f"registry exited early ({proc.returncode}): {log_path.read_text(errors='replace')}"
-                    )
-                try:
-                    with urllib.request.urlopen(
-                        f"http://127.0.0.1:{port}/v2/", timeout=1
-                    ) as resp:
-                        if resp.status == 200:
-                            break
-                except urllib.error.HTTPError as err:
-                    if htpasswd_line is not None and err.code == 401:
-                        break
-                    time.sleep(0.1)
-                except OSError:
-                    time.sleep(0.1)
-            else:
-                raise RuntimeError("Timed out waiting for local distribution registry")
-            yield f"127.0.0.1:{port}"
+            yield wait_for_registry(
+                proc, log_path, 401 if htpasswd_line is not None else 200
+            )
         finally:
             proc.terminate()
             try:
