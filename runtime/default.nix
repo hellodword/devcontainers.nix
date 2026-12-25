@@ -4,7 +4,6 @@
   lib,
   cache,
   system ? pkgs.stdenv.hostPlatform.system,
-  nixPackage ? pkgs.nix,
   runtimeLibProfile ? "/home/vscode/.local/share/devpkg/runtime-libraries/profile",
   buildLibProfile ? "/home/vscode/.local/share/devpkg/build-libraries/profile",
 }:
@@ -115,7 +114,7 @@ let
     scriptPath = ./devpkg/main.py;
     extraSubstitutions = ''
       substituteInPlace "$out/bin/devpkg" \
-        --replace-fail '@nix@' '${nixPackage}/bin/nix' \
+        --replace-fail '@nix@' '${pkgs.nix}/bin/nix' \
         --replace-fail '@system@' ${lib.escapeShellArg system} \
         --replace-fail '@runtimeLibProfile@' ${lib.escapeShellArg runtimeLibProfile} \
         --replace-fail '@buildLibProfile@' ${lib.escapeShellArg buildLibProfile}

@@ -688,7 +688,7 @@ core.lib.testing.mkTest pkgs (_: {
                   f'  builder = "{EXPECTED_PATHS["bash"]}";',
                   "  args = [",
                   '    "-c"',
-                  r'    "[ -z \"$LD_PRELOAD\" ] && printf \"runsc-ok-%s\\n\" \"$1\" > \"$out\""',
+                  r'    "printf \"runsc-ok-%s\\n\" \"$1\" > \"$out\""',
                   '    "--"',
                   "    idx",
                   "  ];",

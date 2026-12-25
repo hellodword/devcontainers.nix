@@ -69,8 +69,6 @@ let
     net-tools
   ];
 
-  wrappedNix = import ./gvisor-pty-shim.nix { inherit pkgs; };
-
   cliContainerPackages = with pkgs; [
     just
     android-tools
@@ -79,7 +77,7 @@ let
     docker-buildx
     docker-compose
     docker-credential-helpers
-    wrappedNix
+    nix
   ];
 
   nixIndexUsrPackages = with pkgs; [
@@ -416,7 +414,6 @@ in
 {
   cliChecks = cli.checks;
   inherit
-    wrappedNix
     usrPackages
     runtimeLayerPackages
     runtimeUsrPackages

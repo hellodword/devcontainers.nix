@@ -36,7 +36,6 @@ let
       cache
       system
       ;
-    nixPackage = foundation.wrappedNix;
     inherit (foundation) runtimeLibProfile buildLibProfile;
   };
   independentCli = import ./agents.nix { inherit inputs system collectCli; };

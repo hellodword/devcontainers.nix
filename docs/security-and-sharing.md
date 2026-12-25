@@ -39,7 +39,7 @@ In Linux VFS, bind-mounting a file or directory onto a target path requires an e
   ```bash
   --cap-drop=ALL --security-opt=no-new-privileges:true
   ```
-- **Userspace kernel sandboxing (`gVisor`)**: The image supports `--runtime=runsc` (including single-user `nix build` and `nix develop` via the built-in PTY `EIO` retry shim) to reduce direct host kernel syscall exposure.
+- **Userspace kernel sandboxing (`gVisor`)**: The image supports `--runtime=runsc` (including single-user `nix build` and `nix develop`) to reduce direct host kernel syscall exposure.
 
 ---
 
