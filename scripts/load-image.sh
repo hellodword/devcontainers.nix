@@ -38,6 +38,8 @@ if [[ -z "${OCI_DIR:-}" || ! -f "${OCI_DIR}/index.json" ]]; then
 fi
 
 target_ref="ghcr.io/hellodword/devcontainers-dev:${tag}"
+# skopeo decompresses Zstd OCI layers into a temporary docker-archive under TMPDIR.
+# Defaulting to /tmp uses RAM-backed tmpfs on workstations; override TMPDIR on disk-backed runners.
 tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/devcontainer-load.XXXXXX")"
 trap 'rm -rf -- "$tmpdir"' EXIT
 

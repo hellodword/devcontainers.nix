@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 TOOLCHAIN_CHECKS: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("gcc", ("--version",), None),
@@ -200,6 +204,227 @@ def check_extensions(
     return len(extension_store_paths)
 
 
+def _load_python_script(module_name: str, script_path: Path) -> Any:
+    loader = importlib.machinery.SourceFileLoader(module_name, str(script_path))
+    spec = importlib.util.spec_from_loader(module_name, loader)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_devpkg(usr_root: Path) -> None:
+    devpkg = _load_python_script("devpkg_test", usr_root / "usr" / "bin" / "devpkg")
+    sys_name = devpkg.SYSTEM
+
+    profile_data = {
+        "elements": {
+            "pytest": {
+                "attrPath": f"legacyPackages.{sys_name}.python311Packages.pytest"
+            },
+            "ripgrep": {"attrPath": f"legacyPackages.{sys_name}.ripgrep"},
+            "nested": {
+                "attrPath": f"legacyPackages.{sys_name}.extra.python312Packages.pytest"
+            },
+        }
+    }
+    # Qualified attribute requests must not match another package set via bare leaf fallback.
+    assert devpkg.profile_matches(profile_data, "python312Packages.pytest") == []
+    assert (
+        devpkg.profile_matches(profile_data, "nixpkgs#python312Packages.pytest") == []
+    )
+    assert devpkg.profile_matches(profile_data, "python311Packages.pytest") == [
+        "pytest"
+    ]
+    assert devpkg.profile_matches(profile_data, "nixpkgs#python311Packages.pytest") == [
+        "pytest"
+    ]
+    # Unqualified requests retain leaf matching across package sets.
+    assert devpkg.profile_matches(profile_data, "pytest") == ["nested", "pytest"]
+    assert devpkg.profile_matches(profile_data, "ripgrep") == ["ripgrep"]
+
+    key_only_data = {
+        "elements": {
+            "python312Packages.pytest": {"attrPath": ""},
+            "pytest": {
+                "attrPath": f"legacyPackages.{sys_name}.python311Packages.pytest"
+            },
+        }
+    }
+    assert devpkg.profile_matches(key_only_data, "python312Packages.pytest") == [
+        "python312Packages.pytest"
+    ]
+
+    # eval_package_scope passes ref/parent/system via --argstr and resists ${...} injection.
+    payload = '${builtins.abort "injected"}'
+    recorded_args: list[list[str]] = []
+    orig_nix_run = devpkg.nix_run
+    orig_symlink = devpkg.NIXPKGS_SYMLINK
+
+    with tempfile.TemporaryDirectory(prefix="devpkg-scope-") as tmp:
+        root = Path(tmp)
+        flake_dir = root / "fake-nixpkgs"
+        flake_dir.mkdir()
+        (flake_dir / "flake.nix").write_text(
+            f"""{{
+  outputs = {{ self }}: {{
+    legacyPackages.{sys_name} = {{
+      hello = 1;
+      python3Packages = {{
+        pytest = 1;
+        requests = 2;
+      }};
+    }};
+  }};
+}}
+""",
+            encoding="utf-8",
+        )
+        flake_link = root / "nixpkgs-link"
+        os.symlink(flake_dir, flake_link)
+        devpkg.NIXPKGS_SYMLINK = flake_link
+
+        def spy_nix_run(args: list[str], *, capture: bool = False, stderr=None):
+            recorded_args.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "[]", "")
+
+        devpkg.nix_run = spy_nix_run
+        try:
+            assert devpkg.eval_package_scope(payload) == []
+        finally:
+            devpkg.nix_run = orig_nix_run
+
+        assert len(recorded_args) == 1
+        argv = recorded_args[0]
+        assert "--argstr" in argv
+        parent_idx = argv.index("parent")
+        assert argv[parent_idx - 1] == "--argstr"
+        assert argv[parent_idx + 1] == payload
+        expr_idx = argv.index("--expr")
+        assert payload not in argv[expr_idx + 1]
+
+        # Exercise real nix eval with isolated state dirs against the synthetic flake.
+        nix_state = root / "nix-state"
+        nix_log = root / "nix-log"
+        nix_conf = root / "nix-conf"
+        for d in (nix_state, nix_log, nix_conf):
+            d.mkdir(parents=True)
+        (nix_conf / "nix.conf").write_text(
+            "sandbox = false\nexperimental-features = nix-command flakes\n",
+            encoding="utf-8",
+        )
+        saved_env = {
+            k: os.environ.get(k)
+            for k in ("NIX_STATE_DIR", "NIX_LOG_DIR", "NIX_CONF_DIR", "NIX_REMOTE")
+        }
+        os.environ["NIX_STATE_DIR"] = str(nix_state)
+        os.environ["NIX_LOG_DIR"] = str(nix_log)
+        os.environ["NIX_CONF_DIR"] = str(nix_conf)
+        os.environ.pop("NIX_REMOTE", None)
+        try:
+            assert devpkg.eval_package_scope("") == ["hello", "python3Packages"]
+            assert devpkg.eval_package_scope("python3Packages") == [
+                "pytest",
+                "requests",
+            ]
+            assert devpkg.eval_package_scope(payload) == []
+        finally:
+            devpkg.NIXPKGS_SYMLINK = orig_symlink
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def check_set_user_id(usr_root: Path) -> None:
+    set_uid = _load_python_script(
+        "devcontainer_set_user_id_test",
+        usr_root / "usr" / "bin" / "devcontainer-set-user-id",
+    )
+
+    # Transient ENOENT is ignored; non-ENOENT traversal errors raise ApplyError.
+    set_uid._walk_error(FileNotFoundError(errno.ENOENT, "vanished", "/tmp/gone"))
+    try:
+        set_uid._walk_error(PermissionError(errno.EACCES, "denied", "/tmp/locked"))
+    except set_uid.ApplyError:
+        pass
+    else:
+        raise AssertionError("Expected ApplyError for PermissionError in _walk_error")
+
+    with tempfile.TemporaryDirectory(prefix="set-user-id-") as tmp:
+        root = Path(tmp)
+        passwd_text = (
+            "root:x:0:0:root:/root:/bin/bash\n"
+            "vscode:x:1000:1000:vscode:/home/vscode:/bin/bash\n"
+            "nobody:x:65534:65534:nobody:/var/empty:/usr/bin/nologin\n"
+        )
+        group_text = "root:x:0:\nvscode:x:1000:vscode\nnogroup:x:65534:\n"
+        (root / "etc").mkdir()
+        passwd_path = root / "etc" / "passwd"
+        group_path = root / "etc" / "group"
+        passwd_path.write_text(passwd_text, encoding="utf-8")
+        group_path.write_text(group_text, encoding="utf-8")
+
+        home_locked = root / "home" / "vscode" / "locked"
+        nix_locked = root / "nix" / "var" / "nix" / "locked"
+        for d in (
+            home_locked,
+            root / "var" / "lib" / "devcontainer",
+            root / "var" / "cache" / "devcontainer-nix",
+            root / "run" / "user" / "1000",
+            root / "nix" / "store" / ".links",
+            nix_locked,
+            root / "nix" / "var" / "log" / "nix",
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        (home_locked / "file.txt").write_text("x", encoding="utf-8")
+        (nix_locked / "db").write_text("y", encoding="utf-8")
+
+        orig_mounts = set_uid.state.mount_points
+        orig_chown = os.chown
+        set_uid.state.mount_points = lambda: set()
+        os.chown = lambda *args, **kwargs: None
+        try:
+            # 1. Unreadable directory under /home/vscode aborts chown_matching_tree before account writes.
+            os.chmod(home_locked, 0o000)
+            try:
+                set_uid.set_user_id(root, 1234, 1235)
+            except set_uid.ApplyError:
+                pass
+            else:
+                raise AssertionError(
+                    "Expected ApplyError for unreadable dir in chown_matching_tree"
+                )
+            assert passwd_path.read_text(encoding="utf-8") == passwd_text
+            assert group_path.read_text(encoding="utf-8") == group_text
+            os.chmod(home_locked, 0o700)
+
+            # 2. Unreadable directory under /nix/var/nix aborts chown_tree before account writes.
+            os.chmod(nix_locked, 0o000)
+            try:
+                set_uid.set_user_id(root, 1234, 1235)
+            except set_uid.ApplyError:
+                pass
+            else:
+                raise AssertionError(
+                    "Expected ApplyError for unreadable dir in chown_tree"
+                )
+            assert passwd_path.read_text(encoding="utf-8") == passwd_text
+            assert group_path.read_text(encoding="utf-8") == group_text
+            os.chmod(nix_locked, 0o700)
+
+            # 3. Once readable, set_user_id succeeds and updates /etc/passwd and /etc/group.
+            set_uid.set_user_id(root, 1234, 1235)
+            assert ":1234:1235:" in passwd_path.read_text(encoding="utf-8")
+            assert "vscode:x:1235:vscode" in group_path.read_text(encoding="utf-8")
+        finally:
+            os.chmod(home_locked, 0o700)
+            os.chmod(nix_locked, 0o700)
+            set_uid.state.mount_points = orig_mounts
+            os.chown = orig_chown
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--usr-root", type=Path, required=True)
@@ -223,6 +448,8 @@ def main(argv: list[str] | None = None) -> int:
         server_roots=server_roots,
         extension_store_paths=extension_store_paths,
     )
+    check_devpkg(args.usr_root)
+    check_set_user_id(args.usr_root)
 
     summary = {
         "binariesVerified": binary_count,

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
 import socketserver
@@ -316,6 +318,152 @@ def test_concurrent_single_path_publish(
     parsed = json.loads(info_out)
     assert store_root in parsed, parsed
     assert parsed[store_root]["narSize"] > 0
+
+
+def _load_python_script(module_name: str, script_path: Path) -> Any:
+    loader = importlib.machinery.SourceFileLoader(module_name, str(script_path))
+    spec = importlib.util.spec_from_loader(module_name, loader)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_post_build_large_drv_and_stderr_drain(
+    work_dir: Path,
+    *,
+    post_build_hook: Path,
+    sample_store_path: Path,
+) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    post_build = _load_python_script(
+        "devcontainer_nix_post_build_test", post_build_hook
+    )
+
+    resolved_sample = sample_store_path.resolve()
+    store_root = "/" + "/".join(resolved_sample.parts[1:4])
+    store_hash = Path(store_root).name.split("-", 1)[0]
+
+    # 1. Large (>512 KiB) .drv files with allowSubstitutes disabled near the end must be detected.
+    padding = "x" * 600_000
+    large_no_subst_drv = work_dir / "large-no-subst.drv"
+    large_no_subst_drv.write_text(
+        f'Derive([("out","{store_root}","","")],[],[],"x86_64-linux","/bin/sh",[],'
+        f'[("pad","{padding}"),("allowSubstitutes","false"),("name","x")])',
+        encoding="utf-8",
+    )
+    large_structured_drv = work_dir / "large-structured-no-subst.drv"
+    large_structured_drv.write_text(
+        f'Derive([("out","{store_root}","","")],[],[],"x86_64-linux","/bin/sh",[],'
+        f'[("pad","{padding}"),("__json","{{\\"allowSubstitutes\\": false}}")])',
+        encoding="utf-8",
+    )
+    large_ok_drv = work_dir / "large-ok.drv"
+    large_ok_drv.write_text(
+        f'Derive([("out","{store_root}","","")],[],[],"x86_64-linux","/bin/sh",[],'
+        f'[("pad","{padding}"),("name","x")])',
+        encoding="utf-8",
+    )
+    assert post_build.drv_disables_substitutes(str(large_no_subst_drv)) is True
+    assert post_build.drv_disables_substitutes(str(large_structured_drv)) is True
+    assert post_build.drv_disables_substitutes(str(large_ok_drv)) is False
+    assert post_build.drv_disables_substitutes(str(work_dir / "missing.drv")) is False
+
+    # End-to-end hook skips publishing when a >512 KiB .drv disables substitutes at the end.
+    skip_cache = work_dir / "skip-large-drv-cache"
+    skip_cache.mkdir()
+    _run_post_build_worker(
+        (str(post_build_hook), str(skip_cache), store_root, str(large_no_subst_drv))
+    )
+    assert not (skip_cache / f"{store_hash}.narinfo").exists()
+
+    # Unreadable or over-limit existing .drv fails closed.
+    unreadable_drv = work_dir / "unreadable.drv"
+    unreadable_drv.write_text("Derive(...)", encoding="utf-8")
+    os.chmod(unreadable_drv, 0o000)
+    try:
+        assert post_build.drv_disables_substitutes(str(unreadable_drv)) is True
+    finally:
+        os.chmod(unreadable_drv, 0o644)
+
+    orig_limit = post_build.MAX_DRV_INSPECT_BYTES
+    post_build.MAX_DRV_INSPECT_BYTES = 1024
+    try:
+        assert post_build.drv_disables_substitutes(str(large_ok_drv)) is True
+    finally:
+        post_build.MAX_DRV_INSPECT_BYTES = orig_limit
+
+    # 2. >64 KiB stderr from both dump-path and zstd must drain concurrently without deadlock.
+    fake_nix = work_dir / "fake-nix"
+    fake_nix.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "sys.stderr.buffer.write(b'D' * 262144)\n"
+        "sys.stderr.buffer.flush()\n"
+        "if os.environ.get('FAIL_DUMP') == '1':\n"
+        "    raise SystemExit(2)\n"
+        "sys.stdout.buffer.write(b'nar-stream-payload')\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_nix, 0o755)
+
+    fake_zstd = work_dir / "fake-zstd"
+    fake_zstd.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "sys.stderr.buffer.write(b'Z' * 262144)\n"
+        "sys.stderr.buffer.flush()\n"
+        "data = sys.stdin.buffer.read()\n"
+        "if os.environ.get('FAIL_ZSTD') == '1':\n"
+        "    raise SystemExit(3)\n"
+        "sys.stdout.buffer.write(data)\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_zstd, 0o755)
+
+    staging_dir = work_dir / "stderr-staging"
+    staging_dir.mkdir()
+    orig_nix_bin = post_build.NIX_BIN
+    orig_zstd_bin = post_build.ZSTD_BIN
+    post_build.NIX_BIN = str(fake_nix)
+    post_build.ZSTD_BIN = str(fake_zstd)
+    try:
+        tmp_nar, file_nix32, file_size = post_build.dump_and_compress_nar(
+            store_root, staging_dir, {}
+        )
+        try:
+            assert file_size == len(b"nar-stream-payload"), file_size
+            assert len(file_nix32) == 52, file_nix32
+            assert tmp_nar.read_bytes() == b"nar-stream-payload"
+        finally:
+            tmp_nar.unlink(missing_ok=True)
+
+        try:
+            post_build.dump_and_compress_nar(
+                store_root, staging_dir, {"FAIL_DUMP": "1"}
+            )
+        except RuntimeError as exc:
+            assert "nix store dump-path failed (2)" in str(exc), exc
+            assert len(str(exc)) <= post_build.STDERR_CAPTURE_LIMIT + 128
+        else:
+            raise AssertionError("Expected RuntimeError when dump-path fails")
+
+        try:
+            post_build.dump_and_compress_nar(
+                store_root, staging_dir, {"FAIL_ZSTD": "1"}
+            )
+        except RuntimeError as exc:
+            assert "zstd failed (3)" in str(exc), exc
+            assert len(str(exc)) <= post_build.STDERR_CAPTURE_LIMIT + 128
+        else:
+            raise AssertionError("Expected RuntimeError when zstd fails")
+
+        assert list(staging_dir.glob("*.tmp")) == []
+    finally:
+        post_build.NIX_BIN = orig_nix_bin
+        post_build.ZSTD_BIN = orig_zstd_bin
 
 
 def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
@@ -1338,6 +1486,11 @@ def main(argv: list[str] | None = None) -> int:
             work_dir / "publish",
             post_build_hook=args.post_build_hook.resolve(),
             nix_bin=args.nix_bin.resolve(),
+            sample_store_path=args.sample_store_path,
+        )
+        test_post_build_large_drv_and_stderr_drain(
+            work_dir / "post-build-safety",
+            post_build_hook=args.post_build_hook.resolve(),
             sample_store_path=args.sample_store_path,
         )
         test_prune_caches_and_symlink_safety(work_dir / "gc")

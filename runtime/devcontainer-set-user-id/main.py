@@ -208,6 +208,13 @@ def require_plain_directory(path: Path) -> None:
             raise ApplyError(f"refusing to traverse symlink directory {parent}")
 
 
+def _walk_error(exc: OSError) -> None:
+    if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT:
+        return
+    target = getattr(exc, "filename", None) or "<unknown>"
+    raise ApplyError(f"failed to traverse {target}: {exc}") from exc
+
+
 def chown_matching_tree(path: Path, identity: Identity, mounts: set[Path]) -> None:
     if state.on_mount(path, mounts):
         return
@@ -216,7 +223,7 @@ def chown_matching_tree(path: Path, identity: Identity, mounts: set[Path]) -> No
     chown_matching_path(path, identity)
     if path.is_symlink() or not path.is_dir():
         return
-    for current, dirs, files in os.walk(path, followlinks=False):
+    for current, dirs, files in os.walk(path, followlinks=False, onerror=_walk_error):
         current_path = Path(current)
         chown_matching_path(current_path, identity)
         dirs[:] = [
@@ -236,7 +243,7 @@ def chown_tree(path: Path, uid: int, gid: int, mounts: set[Path]) -> None:
     chown_path(path, uid, gid)
     if path.is_symlink() or not path.is_dir():
         return
-    for current, dirs, files in os.walk(path, followlinks=False):
+    for current, dirs, files in os.walk(path, followlinks=False, onerror=_walk_error):
         current_path = Path(current)
         chown_path(current_path, uid, gid)
         dirs[:] = [

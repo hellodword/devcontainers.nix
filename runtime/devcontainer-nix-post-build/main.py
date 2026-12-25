@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, "@runtimeLibrary@")
@@ -18,7 +20,10 @@ ZSTD_BIN = "@zstd@"
 
 STORE_HASH_RE = re.compile(r"^[0-9a-df-np-sv-z]{32}$")
 ATERM_NO_SUBST_RE = re.compile(r'\("allowSubstitutes","(?:|0|false)"\)')
+STRUCTURED_NO_SUBST_RE = re.compile(r'\\"allowSubstitutes\\"\s*:\s*false\b')
 CHUNK_BYTES = 262144
+MAX_DRV_INSPECT_BYTES = 32 * 1024 * 1024
+STDERR_CAPTURE_LIMIT = 16384
 
 
 def debug_enabled(environ: dict[str, str]) -> bool:
@@ -35,16 +40,24 @@ def drv_disables_substitutes(drv_path_str: str) -> bool:
         return False
     drv_path = Path(drv_path_str)
     try:
-        if not drv_path.is_file():
-            return False
-        with drv_path.open("r", encoding="utf-8", errors="replace") as handle:
-            text = handle.read(524288)
-    except OSError:
+        st = drv_path.stat()
+    except FileNotFoundError:
         return False
-
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DRV_INSPECT_BYTES:
+        return True
+    try:
+        with drv_path.open("rb") as handle:
+            raw = handle.read(MAX_DRV_INSPECT_BYTES + 1)
+    except OSError:
+        return True
+    if len(raw) > MAX_DRV_INSPECT_BYTES:
+        return True
+    text = raw.decode("utf-8", errors="replace")
     return bool(
         ATERM_NO_SUBST_RE.search(text)
-        or ('"__json","' in text and '\\"allowSubstitutes\\":false' in text)
+        or ('"__json","' in text and STRUCTURED_NO_SUBST_RE.search(text))
     )
 
 
@@ -125,6 +138,33 @@ def format_narinfo(
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+def _drain_stream_bounded(
+    stream, limit: int = STDERR_CAPTURE_LIMIT
+) -> tuple[threading.Thread, bytearray]:
+    captured = bytearray()
+
+    def _reader() -> None:
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                remaining = limit - len(captured)
+                if remaining > 0:
+                    captured.extend(chunk[:remaining])
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+    return thread, captured
+
+
 def dump_and_compress_nar(
     store_path: str, staging_dir: Path, environ: dict[str, str]
 ) -> tuple[Path, str, int]:
@@ -133,6 +173,8 @@ def dump_and_compress_nar(
     clean_env["NIX_PAGER"] = "cat"
     dump_proc: subprocess.Popen | None = None
     zstd_proc: subprocess.Popen | None = None
+    dump_err_thread: threading.Thread | None = None
+    zstd_err_thread: threading.Thread | None = None
     try:
         dump_proc = subprocess.Popen(
             [
@@ -150,14 +192,19 @@ def dump_and_compress_nar(
             env=clean_env,
         )
         assert dump_proc.stdout is not None
+        assert dump_proc.stderr is not None
+        dump_err_thread, dump_err_buf = _drain_stream_bounded(dump_proc.stderr)
         zstd_proc = subprocess.Popen(
             [ZSTD_BIN, "-T0", "-3", "-q", "-c"],
             stdin=dump_proc.stdout,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=clean_env,
         )
         dump_proc.stdout.close()
         assert zstd_proc.stdout is not None
+        assert zstd_proc.stderr is not None
+        zstd_err_thread, zstd_err_buf = _drain_stream_bounded(zstd_proc.stderr)
 
         hasher = hashlib.sha256()
         file_size = 0
@@ -172,16 +219,19 @@ def dump_and_compress_nar(
                 out_handle.write(chunk)
             out_handle.flush()
             os.fsync(out_handle.fileno())
+        zstd_proc.stdout.close()
 
-        _, zstd_err = zstd_proc.communicate()
-        _, dump_err = dump_proc.communicate()
+        zstd_proc.wait()
+        dump_proc.wait()
+        zstd_err_thread.join()
+        dump_err_thread.join()
         if dump_proc.returncode != 0:
             raise RuntimeError(
-                f"nix store dump-path failed ({dump_proc.returncode}): {dump_err.decode('utf-8', 'replace').strip()}"
+                f"nix store dump-path failed ({dump_proc.returncode}): {dump_err_buf.decode('utf-8', 'replace').strip()}"
             )
         if zstd_proc.returncode != 0:
             raise RuntimeError(
-                f"zstd failed ({zstd_proc.returncode}): {zstd_err.decode('utf-8', 'replace').strip()}"
+                f"zstd failed ({zstd_proc.returncode}): {zstd_err_buf.decode('utf-8', 'replace').strip()}"
             )
         if file_size <= 0:
             raise RuntimeError(f"empty compressed NAR stream for {store_path}")
@@ -195,6 +245,10 @@ def dump_and_compress_nar(
         if dump_proc is not None and dump_proc.poll() is None:
             dump_proc.kill()
             dump_proc.wait()
+        if zstd_err_thread is not None:
+            zstd_err_thread.join(timeout=2.0)
+        if dump_err_thread is not None:
+            dump_err_thread.join(timeout=2.0)
         tmp_nar.unlink(missing_ok=True)
         raise
 

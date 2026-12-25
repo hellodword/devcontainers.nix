@@ -61,6 +61,10 @@ let
       echo ".devcontainer expected=read-only actual=writable" >&2
       exit 1
     fi
+    if (printf '{}' > /workspaces/workspace/.devcontainer/devcontainer.json) 2>/dev/null; then
+      echo ".devcontainer/devcontainer.json expected=read-only actual=writable" >&2
+      exit 1
+    fi
 
     # Outbound network must be completely unreachable.
     start_check network.external-ip
@@ -701,6 +705,52 @@ core.lib.testing.mkTest pkgs (
                   timeout=60,
               )
               machine.succeed(as_desktop(f"docker rm -f {q(cid)} >/dev/null 2>&1 || true"))
+
+          with subtest("5. Verify root-level .devcontainer.json read-only mount protection"):
+              root_cfg_ws = "/home/desktop/root-cfg-workspace"
+              machine.succeed(
+                  f"rm -rf {q(root_cfg_ws)} && "
+                  f"mkdir -p {q(root_cfg_ws)} && "
+                  f"printf '%s\\n' {q(json.dumps({'image': LATEST_REF}))} > {q(root_cfg_ws)}/.devcontainer.json && "
+                  f"chown -R desktop:desktop {q(root_cfg_ws)}"
+              )
+              try:
+                  ro_probe_script = (
+                      "set -euo pipefail; "
+                      'jq -e --arg img "$EXPECTED_IMAGE" \'.image == $img\' /workspaces/root-cfg-workspace/.devcontainer.json >/dev/null; '
+                      'if (printf "{}" > /workspaces/root-cfg-workspace/.devcontainer.json) 2>/dev/null; then '
+                      '  echo ".devcontainer.json expected=read-only actual=writable" >&2; exit 1; '
+                      "fi; "
+                      "if rm -f /workspaces/root-cfg-workspace/.devcontainer.json 2>/dev/null; then "
+                      '  echo ".devcontainer.json expected=protected actual=removable" >&2; exit 1; '
+                      "fi; "
+                      "echo ok > /workspaces/root-cfg-workspace/writable-probe.txt"
+                  )
+                  machine.succeed(
+                      as_desktop(
+                          f"docker run --rm --network none "
+                          f"-e EXPECTED_IMAGE={q(LATEST_REF)} "
+                          f"-v {q(root_cfg_ws)}:/workspaces/root-cfg-workspace "
+                          f"-v {q(root_cfg_ws)}/.devcontainer.json:/workspaces/root-cfg-workspace/.devcontainer.json:ro "
+                          f"-w /workspaces/root-cfg-workspace "
+                          f"{LATEST_REF} bash -c "
+                          + q(ro_probe_script)
+                      ),
+                      timeout=60,
+                  )
+                  host_cfg = json.loads(
+                      machine.succeed(f"cat {q(root_cfg_ws)}/.devcontainer.json")
+                  )
+                  assert host_cfg == {"image": LATEST_REF}, (
+                      f"Host .devcontainer.json modified: {host_cfg!r}"
+                  )
+                  assert (
+                      machine.succeed(f"cat {q(root_cfg_ws)}/writable-probe.txt").strip()
+                      == "ok"
+                  )
+                  machine.succeed(f"test ! -e {q(root_cfg_ws)}/.devcontainer")
+              finally:
+                  machine.succeed(f"rm -rf {q(root_cfg_ws)}")
     '';
   }
 )

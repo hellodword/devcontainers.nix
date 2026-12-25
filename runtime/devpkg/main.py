@@ -254,20 +254,52 @@ def normalize_outputs_arg(outputs: str) -> str:
     return normalized
 
 
+PACKAGE_SCOPE_EXPR = """
+{ ref, parent, system }:
+let
+  flake = builtins.getFlake ref;
+  pkgs =
+    if flake ? legacyPackages && builtins.hasAttr system flake.legacyPackages then
+      flake.legacyPackages.${system}
+    else
+      flake.packages.${system};
+  parts = builtins.filter (part: builtins.isString part && part != "") (builtins.split "\\\\." parent);
+  scope = builtins.foldl'
+    (current: name:
+      if builtins.isAttrs current && builtins.hasAttr name current then
+        builtins.getAttr name current
+      else
+        { })
+    pkgs
+    parts;
+in
+  { names = if builtins.isAttrs scope then builtins.attrNames scope else [ ]; }
+"""
+
+
 def profile_matches(data: dict, requested: str) -> list[str]:
     attr = normalize_attr(requested)
-    base = attr.rsplit(".", 1)[-1]
+    qualified = "." in attr
+    scoped_attr_paths = {
+        attr,
+        f"legacyPackages.{SYSTEM}.{attr}",
+        f"packages.{SYSTEM}.{attr}",
+    }
     elements = data.get("elements") or {}
     matches = []
     for key, value in elements.items():
         attr_path = ""
         if isinstance(value, dict):
             attr_path = value.get("attrPath") or ""
-        if (
-            key in {requested, attr, base}
-            or attr_path == attr
-            or attr_path.endswith((f".{attr}", f".{base}"))
-        ):
+        if qualified:
+            matched = key in {requested, attr} or attr_path in scoped_attr_paths
+        else:
+            matched = (
+                key in {requested, attr}
+                or attr_path in scoped_attr_paths
+                or attr_path.endswith(f".{attr}")
+            )
+        if matched:
             matches.append(key)
     return sorted(set(matches))
 
@@ -464,31 +496,24 @@ def write_package_cache(parent: str, cache_key: str, attr_names: list[str]) -> N
 
 def eval_package_scope(parent: str) -> list[str] | None:
     ref = nixpkgs_ref()
-    expr = f"""
-    let
-      ref = {json.dumps(ref)};
-      parent = {json.dumps(parent)};
-      system = {json.dumps(SYSTEM)};
-      flake = builtins.getFlake ref;
-      pkgs =
-        if flake ? legacyPackages && builtins.hasAttr system flake.legacyPackages then
-          flake.legacyPackages.${{system}}
-        else
-          flake.packages.${{system}};
-      parts = builtins.filter (part: builtins.isString part && part != "") (builtins.split "\\\\." parent);
-      scope = builtins.foldl'
-        (current: name:
-          if builtins.isAttrs current && builtins.hasAttr name current then
-            builtins.getAttr name current
-          else
-            {{ }})
-        pkgs
-        parts;
-    in
-      if builtins.isAttrs scope then builtins.attrNames scope else [ ]
-    """
     result = nix_run(
-        ["eval", "--impure", "--json", "--expr", expr],
+        [
+            "eval",
+            "--impure",
+            "--json",
+            "--argstr",
+            "ref",
+            ref,
+            "--argstr",
+            "parent",
+            parent,
+            "--argstr",
+            "system",
+            SYSTEM,
+            "--expr",
+            PACKAGE_SCOPE_EXPR,
+            "names",
+        ],
         capture=True,
         stderr=subprocess.DEVNULL,
     )
