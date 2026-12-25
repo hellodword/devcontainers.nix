@@ -165,6 +165,17 @@ def check_machine_settings(
         verify_settings_payload(
             fs_settings.read_text(encoding="utf-8"), usr_root, str(fs_settings)
         )
+    nix_conf_path = filesystem_root / "etc" / "nix" / "nix.conf"
+    assert nix_conf_path.is_file(), f"Missing {nix_conf_path}"
+    include_lines = [
+        line.strip()
+        for line in nix_conf_path.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("!include ")
+    ]
+    assert include_lines == [
+        "!include /home/vscode/.local/state/devcontainer/nix-local-cache.conf"
+    ], include_lines
+
     return len(server_roots)
 
 

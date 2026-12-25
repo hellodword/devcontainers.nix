@@ -291,7 +291,27 @@ def render_markdown_summary(result: dict) -> str:
     return "\n".join(lines)
 
 
+def validate_action_sha(flake_lock: Path, raw_action_sha: str) -> tuple[str, str]:
+    core_sha = read_locked_core_sha(flake_lock)
+    action_sha = raw_action_sha.strip().lower()
+    if raw_action_sha:
+        if not HEX40_RE.match(action_sha):
+            raise PublishError(
+                f"--action-sha must be a 40-character lowercase hex SHA, got {raw_action_sha!r}"
+            )
+        if not HEX40_RE.match(core_sha):
+            raise PublishError(
+                f"--action-sha requires a valid locked core revision (40 lowercase hex characters) in {flake_lock}"
+            )
+        if action_sha != core_sha:
+            raise PublishError(
+                f"CI action commit ({action_sha}) does not match locked core commit in {flake_lock} ({core_sha})"
+            )
+    return core_sha, action_sha
+
+
 def publish(args: argparse.Namespace) -> dict:
+    core_sha, action_sha = validate_action_sha(args.flake_lock, args.action_sha)
     tls_verify = args.tls_verify == "true"
     with prepared_authfile(
         registry=args.registry,
@@ -304,7 +324,10 @@ def publish(args: argparse.Namespace) -> dict:
                 raise PublishError(
                     "--preflight-only requires --login-env or --authfile"
                 )
-            result = {"preflight": "ok", "registry": args.registry}
+            result: dict[str, str] = {"preflight": "ok", "registry": args.registry}
+            if args.action_sha:
+                result["coreSha"] = core_sha
+                result["actionSha"] = action_sha
             print(json.dumps(result, sort_keys=True))
             return result
 
@@ -318,7 +341,13 @@ def publish(args: argparse.Namespace) -> dict:
 
         oci_dir = resolve_oci_dir(args.oci_dir, args.manifest)
         return _publish_with_auth(
-            args, oci_dir, commit_sha, tls_verify, active_authfile
+            args,
+            oci_dir,
+            commit_sha,
+            tls_verify,
+            active_authfile,
+            core_sha=core_sha,
+            action_sha=action_sha,
         )
 
 
@@ -362,23 +391,10 @@ def _publish_with_auth(
     commit_sha: str,
     tls_verify: bool,
     authfile: Path | None,
+    *,
+    core_sha: str,
+    action_sha: str,
 ) -> dict:
-    core_sha = read_locked_core_sha(args.flake_lock)
-    action_sha = args.action_sha.strip().lower()
-    if args.action_sha:
-        if not HEX40_RE.match(action_sha):
-            raise PublishError(
-                f"--action-sha must be a 40-character lowercase hex SHA, got {args.action_sha!r}"
-            )
-        if not HEX40_RE.match(core_sha):
-            raise PublishError(
-                f"--action-sha requires a valid locked core revision (40 lowercase hex characters) in {args.flake_lock}"
-            )
-        if action_sha != core_sha:
-            raise PublishError(
-                f"CI action commit ({action_sha}) does not match locked core commit in {args.flake_lock} ({core_sha})"
-            )
-
     image_base = f"{args.registry}/{args.repository}"
     local_digests = parse_local_oci_digests(oci_dir)
     expected = local_digests["latest"]

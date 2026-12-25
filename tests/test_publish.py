@@ -138,3 +138,63 @@ class PublishActionShaTests(unittest.TestCase):
         receipt = publish.publish(self.args)
         self.assertEqual(receipt["coreSha"], "unknown")
         self.assertEqual(receipt["actionSha"], "")
+
+    def _preflight_args(self, *extra: str):
+        authfile = self.work_dir / "auth.json"
+        authfile.write_text("{}\n", encoding="utf-8")
+        return publish.build_parser().parse_args(
+            [
+                "--registry",
+                "ghcr.io",
+                "--authfile",
+                str(authfile),
+                "--preflight-only",
+                "--flake-lock",
+                str(self.args.flake_lock),
+                *extra,
+            ]
+        )
+
+    def test_preflight_matching_action_sha(self):
+        args = self._preflight_args("--action-sha", self.core_sha)
+        receipt = publish.publish(args)
+        self.assertEqual(
+            receipt,
+            {
+                "preflight": "ok",
+                "registry": "ghcr.io",
+                "coreSha": self.core_sha,
+                "actionSha": self.core_sha,
+            },
+        )
+
+    def test_preflight_mismatched_action_sha(self):
+        args = self._preflight_args("--action-sha", "b" * 40)
+        with self.assertRaisesRegex(
+            publish.PublishError, "does not match locked core commit"
+        ):
+            publish.publish(args)
+
+    def test_preflight_invalid_action_sha(self):
+        for action_sha in ("abc123", " "):
+            with self.subTest(action_sha=action_sha):
+                args = self._preflight_args("--action-sha", action_sha)
+                with self.assertRaisesRegex(
+                    publish.PublishError, "--action-sha must be"
+                ):
+                    publish.publish(args)
+
+    def test_preflight_invalid_lock_with_action_sha(self):
+        for path in invalid_core_locks(self.work_dir):
+            with self.subTest(lock=path.name):
+                args = self._preflight_args("--action-sha", self.core_sha)
+                args.flake_lock = path
+                with self.assertRaisesRegex(
+                    publish.PublishError, "valid locked core revision"
+                ):
+                    publish.publish(args)
+
+    def test_preflight_without_action_sha_omits_sha_fields(self):
+        args = self._preflight_args()
+        receipt = publish.publish(args)
+        self.assertEqual(receipt, {"preflight": "ok", "registry": "ghcr.io"})

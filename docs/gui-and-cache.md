@@ -61,7 +61,7 @@ At container startup (`devcontainer-entrypoint`) and on `postStart` (`devcontain
    - Enabled when `DEVCONTAINER_HOST_STORE_CACHE_ADDR` is explicitly provided; performs a concurrent `100ms` HTTP `GET /nix-cache-info` check and activates the substituter (`trusted=1&priority=20`) only when the endpoint returns HTTP `200` with `StoreDir: /nix/store`.
    - Streams store paths already present on the host over the container bridge into the container's ephemeral `upperdir` (reclaimed automatically when `--rm` containers exit) while keeping the host store strictly read-only and avoiding VFS mount shadowing or live host SQLite `immutable=1` lock conflicts.
 4. **Tier 4 — Host `oranc` OCI cache proxy & public signed caches**:
-   - When `DEVCONTAINER_LOCAL_CACHE_ADDR` is set and the TCP probe connects within `100ms`, the runtime appends `http://<addr>/ghcr.io/hellodword/{nixos-config-cache,devcontainers-nix-cache}`.
+   - When `DEVCONTAINER_LOCAL_CACHE_ADDR` is set and the TCP probe connects within `100ms`, the runtime appends `http://<addr>/ghcr.io/hellodword/{nixos-config-cache,devcontainers-nix-cache}` (plus `devcontainers-nix-cache-private` when configured by the locked `core` cache contract, with `fallback = true`).
 
 The generated `nix-local-cache.conf` sets `fallback = true` so Nix can build from source if fetching a substitute fails. Cache transfers use Nix's default 15-second connection timeout and up to five attempts per transfer.
 

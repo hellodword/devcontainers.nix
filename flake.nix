@@ -18,6 +18,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     treefmt-nix.follows = "core/treefmt-nix";
+    # Retains its own locked nixpkgs without follows so prebuilt agent binaries substitute directly from cache.numtide.com.
     llm-agents.url = "github:numtide/llm-agents.nix";
     nix2container = {
       url = "github:nlewo/nix2container";

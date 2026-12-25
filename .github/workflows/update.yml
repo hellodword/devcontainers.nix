@@ -2,7 +2,7 @@ name: Update flake inputs
 
 on:
   schedule:
-    - cron: "17 21 * * *"
+    - cron: "17 1 * * *"
   workflow_dispatch:
     inputs:
       lane:
@@ -36,6 +36,8 @@ jobs:
         /ci/jobs/publish-cli/bin/publish-devcontainers \
           --registry ghcr.io \
           --login-env \
+          --flake-lock /workspace/flake.lock \
+          --action-sha "$NIX_CI_INFRA_SHA" \
           --preflight-only
       release: |
         /ci/jobs/publish-cli/bin/publish-devcontainers \
@@ -69,6 +71,8 @@ jobs:
         /ci/jobs/publish-cli/bin/publish-devcontainers \
           --registry ghcr.io \
           --login-env \
+          --flake-lock /workspace/flake.lock \
+          --action-sha "$NIX_CI_INFRA_SHA" \
           --preflight-only
       release: |
         /ci/jobs/publish-cli/bin/publish-devcontainers \

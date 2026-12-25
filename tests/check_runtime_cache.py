@@ -208,9 +208,18 @@ def test_discovery_and_probes(work_dir: Path) -> None:
             post_build_hook=hook_path,
             shared_cache_dir=unmounted_cache,
         )
-        oranc_uris = (
-            f"http://{oranc_addr}/ghcr.io/hellodword/nixos-config-cache "
-            f"http://{oranc_addr}/ghcr.io/hellodword/devcontainers-nix-cache"
+        base_repos = (
+            "ghcr.io/hellodword/nixos-config-cache",
+            "ghcr.io/hellodword/devcontainers-nix-cache",
+        )
+        private_repos = (
+            *base_repos,
+            "ghcr.io/hellodword/devcontainers-nix-cache-private",
+        )
+        configured_repos = state.local_cache_repositories()
+        assert configured_repos in {base_repos, private_repos}, configured_repos
+        oranc_uris = " ".join(
+            f"http://{oranc_addr}/{repo}" for repo in configured_repos
         )
         assert_cache_config(f"extra-substituters = {oranc_uris}", "fallback = true")
 

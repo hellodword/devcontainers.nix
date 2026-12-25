@@ -66,8 +66,6 @@ mkProject {
         pkgs.vscode
         pkgs.vscode.vscodeServer
         pkgs.vscode-extensions.ms-vscode-remote.remote-containers
-      ];
-      extraExcluded = [
         images.image
         images.oci
       ];

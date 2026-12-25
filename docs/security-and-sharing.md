@@ -5,7 +5,7 @@
 `devcontainers.nix` targets high-autonomy coding workflows where processes inside the container compile arbitrary project code, execute build scripts, install user-scoped packages, and run tests:
 
 1. **The container interior is untrusted.** Standard unprivileged Docker containers run without nested user or mount namespaces. The image sets `sandbox = false`, so Nix builds run directly in the container with the same `vscode` permissions (`1000:1000`) as coding agents.
-2. **Shared writable mounts merge inter-container trust**: Mounting the same writable host directory into multiple containers places those containers in a shared trust domain for that resource.
+2. **Shared writable mounts merge inter-container trust**: Mounting shared writable toolchain pools (`CARGO_HOME` including `$CARGO_HOME/bin` on `PATH`, `GRADLE_USER_HOME`, `CCACHE_DIR`), shared host coding-agent directories, or the shared `trusted=1` local Nix binary cache (`/var/cache/devcontainer-nix`) places concurrent containers in one single-user workstation trust domain.
 3. **The host OS is the hard security boundary**: Compromised processes inside a container must not read unauthorized host files, invoke host control planes, or achieve **boomerang execution**—writing files into a mounted directory that a host process later parses, sources, or executes.
 
 Evaluate every writable bind mount with a single question: **does any process running directly on the host parse, source, or execute files from this path?**
@@ -20,17 +20,18 @@ When bind-mounting a host Git checkout read-write (`-v "$PWD:/workspaces/${PWD##
 
 - **Git configuration and hooks**: `.git/config` directives (`core.fsmonitor`, `core.sshCommand`, `diff.*.textconv`, `filter.*.clean`, `filter.*.smudge`) and `.git/hooks/*` execute commands as the host user when running `git status`, `git diff`, or `git commit` on the host.
 - **Host environment loaders**: `.envrc` (`direnv`) and host-side shell hooks execute on the host if approved there.
-- **`.devcontainer` lifecycle hooks**: Dev Container `initializeCommand` executes on the host. While `devcontainer.metadata` mounts `.devcontainer` read-only for Dev Container clients, standalone `docker run` ignores image metadata labels. Protect `.devcontainer` explicitly in `docker run` whenever present:
+- **`.devcontainer` and `.devcontainer.json` lifecycle hooks**: Dev Container `initializeCommand` executes on the host. While `devcontainer.metadata` mounts `.devcontainer` read-only for Dev Container clients, standalone `docker run` ignores image metadata labels. Protect both `.devcontainer` and root-level `.devcontainer.json` explicitly as `:ro` bind mounts whenever present, and reject symlinked paths whose physical target resolves outside the workspace:
 
 ```bash
 -v "$PWD/.devcontainer:/workspaces/${PWD##*/}/.devcontainer:ro"
+-v "$PWD/.devcontainer.json:/workspaces/${PWD##*/}/.devcontainer.json:ro"
 ```
 
 For untrusted third-party repositories, use a dedicated container clone rather than sharing an active host checkout.
 
 ### Nested Read-Only Mount Stubs Inside a Workspace
 
-In Linux VFS, bind-mounting a file or directory onto a target path requires an existing mountpoint inode at that target. Conditionally append workspace-level `:ro` mounts (such as `.devcontainer`, `AGENTS.md`, or `.agents`) in a launch wrapper only when the corresponding path already exists in `$PWD` so the Docker daemon never creates `root:root` stub files in the host working tree.
+In Linux VFS, bind-mounting a file or directory onto a target path requires an existing mountpoint inode at that target. Conditionally append workspace-level `:ro` mounts (such as `.devcontainer`, `.devcontainer.json`, `AGENTS.md`, or `.agents`) in a launch wrapper only when the corresponding path already exists in `$PWD` and is not a symlink resolving outside the workspace, so the Docker daemon never creates `root:root` stub files in the host working tree.
 
 ### Capability Sockets and Kernel Surface Reduction
 
@@ -154,7 +155,7 @@ Host wrappers launching `ghcr.io/hellodword/devcontainers-dev:latest` directly v
 | Boundary                     | Host Launcher Responsibility                                                                                                                                                                                                |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Image pinning                | Inspect the local tag once to resolve `.Id` and `Config.Labels["devcontainers.nix.cache-layout"]`, then invoke `docker run --pull=never` against that immutable image ID                                                    |
-| Workspace & `:ro` guards     | Mount the primary repository at `/workspaces/<repo>` (`-w /workspaces/<repo>`) and any additional peer repositories at `/workspaces/<peer>`, overlaying `:ro` bind mounts on existing `.devcontainer` and shared rule paths |
+| Workspace & `:ro` guards     | Mount the primary repository at `/workspaces/<repo>` (`-w /workspaces/<repo>`) and any additional peer repositories at `/workspaces/<peer>`, rejecting symlinked `.devcontainer` / `.devcontainer.json` paths (verifying physical resolution stays within the workspace) and overlaying `:ro` bind mounts on existing `.devcontainer`, root `.devcontainer.json`, and shared rule paths |
 | Cache pools                  | Validate `mounts[]` (`id`, `target` under `/home/vscode/` or `/var/cache/`, octal `mode`) and bind `~/.local/state/devcontainers/cache/<id>:<target>`                                                                       |
 | Runtime endpoints & timezone | Pass optional `DEVCONTAINER_LOCAL_CACHE_ADDR`, `DEVCONTAINER_HOST_STORE_CACHE_ADDR` (omitted under `--network=none`), and IANA `TZ`                                                                                         |
 
@@ -170,7 +171,21 @@ repo_name="$(basename "$workdir")"
 state_root="${XDG_STATE_HOME:-$HOME/.local/state}/devcontainers"
 
 ro_mounts=()
-[[ -e "$workdir/.devcontainer" ]] && ro_mounts+=(-v "$(realpath -e -- "$workdir/.devcontainer"):/workspaces/$repo_name/.devcontainer:ro")
+for guard in .devcontainer .devcontainer.json; do
+  guard_path="$workdir/$guard"
+  if [[ -L "$guard_path" ]]; then
+    echo "Refusing symlinked workspace guard path: $guard_path" >&2
+    exit 1
+  fi
+  if [[ -e "$guard_path" ]]; then
+    resolved_guard="$(realpath -e -- "$guard_path")"
+    [[ "$resolved_guard" == "$workdir/$guard" ]] || {
+      echo "Workspace guard escapes repository root: $guard_path" >&2
+      exit 1
+    }
+    ro_mounts+=(-v "$resolved_guard:/workspaces/$repo_name/$guard:ro")
+  fi
+done
 
 cache_mounts=()
 while IFS=$'\t' read -r id target mode; do
@@ -188,3 +203,11 @@ docker run --rm -it --pull=never --init \
   "$image_id" \
   bash
 ```
+
+---
+
+## CI Execution and Binary Cache Trust Boundaries
+
+- **Single-tenant `master` execution**: CI verification and automated flake updates run exclusively on the protected `master` branch without `pull_request` triggers, keeping signing keys and registry credentials scoped to repository-owned commits.
+- **Public vs. private GHCR cache tiers**: Redistributable closures publish to `ghcr.io/hellodword/devcontainers-nix-cache`, while non-redistributable packages and assembled OCI image artifacts (`images.image`, `images.oci`) publish to `ghcr.io/hellodword/devcontainers-nix-cache-private`.
+- **Upstream `llm-agents` binary substitution**: The `llm-agents` flake input retains its own locked `nixpkgs` without `follows` so prebuilt coding-agent binaries substitute directly from `cache.numtide.com`.

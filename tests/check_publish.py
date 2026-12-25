@@ -715,8 +715,66 @@ def verify_authenticated_skopeo_login_and_publish(
             capture_output=True,
             text=True,
         )
-        assert json.loads(preflight_proc.stdout)["preflight"] == "ok", (
-            preflight_proc.stdout
+        assert json.loads(preflight_proc.stdout) == {
+            "preflight": "ok",
+            "registry": auth_reg,
+        }, preflight_proc.stdout
+
+        repo_lock = REPO_ROOT / "flake.lock"
+        lock_data = json.loads(repo_lock.read_text(encoding="utf-8"))
+        locked_core_sha = lock_data["nodes"][
+            lock_data["nodes"][lock_data.get("root", "root")]["inputs"]["core"]
+        ]["locked"]["rev"]
+        drifted_action_sha = ("b" if locked_core_sha[0] != "b" else "c") * 40
+
+        preflight_matched = subprocess.run(
+            [
+                str(publish_bin),
+                "--registry",
+                auth_reg,
+                "--tls-verify",
+                "false",
+                "--login-env",
+                "--flake-lock",
+                str(repo_lock),
+                "--action-sha",
+                locked_core_sha,
+                "--preflight-only",
+            ],
+            env=auth_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert json.loads(preflight_matched.stdout) == {
+            "actionSha": locked_core_sha,
+            "coreSha": locked_core_sha,
+            "preflight": "ok",
+            "registry": auth_reg,
+        }, preflight_matched.stdout
+
+        preflight_mismatch = subprocess.run(
+            [
+                str(publish_bin),
+                "--registry",
+                auth_reg,
+                "--tls-verify",
+                "false",
+                "--login-env",
+                "--flake-lock",
+                str(repo_lock),
+                "--action-sha",
+                drifted_action_sha,
+                "--preflight-only",
+            ],
+            env=auth_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert preflight_mismatch.returncode == 2, preflight_mismatch
+        assert "does not match locked core commit" in preflight_mismatch.stderr, (
+            preflight_mismatch.stderr
         )
 
         auth_proc = subprocess.run(
