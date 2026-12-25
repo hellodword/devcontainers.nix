@@ -256,7 +256,9 @@ def publish_outputs(
         tmp_nar, file_nix32, file_size = dump_and_compress_nar(
             store_path, staging_dir, environ
         )
-        state.publish_immutable_file(tmp_nar, nar_dir / f"{file_nix32}.nar.zst")
+        state.publish_immutable_file(
+            tmp_nar, nar_dir / f"{file_nix32}.nar.zst", refresh_existing=True
+        )
         narinfo_payload = format_narinfo(
             store_path,
             file_nix32=file_nix32,

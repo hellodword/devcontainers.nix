@@ -112,20 +112,49 @@ def create_staging_temp(
     raise StateError(f"failed to allocate unique staging file in {staging_dir}")
 
 
-def publish_immutable_file(tmp_path: Path, dest_path: Path) -> bool:
+def _refresh_existing_regular_file(dest_path: Path) -> bool:
+    """Refresh timestamps on an existing regular file; return False if concurrently removed."""
     try:
-        try:
-            os.link(tmp_path, dest_path)
-            return True
-        except FileExistsError:
-            return False
-        except OSError as exc:
-            if exc.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS}:
-                raise
-            if dest_path.exists() or dest_path.is_symlink():
-                return False
-            os.replace(tmp_path, dest_path)
-            return True
+        st = os.lstat(dest_path)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        raise StateError(f"existing destination is not a regular file: {dest_path}")
+    try:
+        os.utime(dest_path, None, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def publish_immutable_file(
+    tmp_path: Path, dest_path: Path, *, refresh_existing: bool = True
+) -> bool:
+    try:
+        for _ in range(8):
+            try:
+                os.link(tmp_path, dest_path)
+                return True
+            except FileExistsError:
+                if not refresh_existing:
+                    return False
+                if _refresh_existing_regular_file(dest_path):
+                    return False
+                continue
+            except OSError as exc:
+                if exc.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS}:
+                    raise
+                if dest_path.exists() or dest_path.is_symlink():
+                    if not refresh_existing:
+                        return False
+                    if _refresh_existing_regular_file(dest_path):
+                        return False
+                    continue
+                os.replace(tmp_path, dest_path)
+                return True
+        raise StateError(
+            f"failed to publish {dest_path} after repeated concurrent removals"
+        )
     finally:
         tmp_path.unlink(missing_ok=True)
 

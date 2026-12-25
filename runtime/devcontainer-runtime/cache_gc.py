@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import posixpath
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +21,9 @@ import devcontainer_state as state
 
 DEFAULT_GRACE_SECONDS = 600.0
 MOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+MODE_RE = re.compile(r"^0[0-7]{3}$")
+ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+ALLOWED_TARGET_PREFIXES = ("/home/vscode/", "/var/cache/")
 SUPPORTED_STRATEGIES = {
     "nix-tombstone",
     "cargo",
@@ -62,12 +68,15 @@ def load_cache_layout(layout_path: Path | None = None) -> list[dict]:
         raise ValueError(f"Empty or invalid mounts in {path}")
 
     seen_ids: set[str] = set()
+    seen_targets: set[str] = set()
     validated: list[dict] = []
     for item in mounts:
         if not isinstance(item, dict):
             raise TypeError(f"Invalid mount entry in {path}: {item!r}")
         mount_id = item.get("id")
         target = item.get("target")
+        mode = item.get("mode")
+        env_name = item.get("env")
         prune_spec = item.get("prune")
         if not isinstance(mount_id, str) or not MOUNT_ID_RE.match(mount_id):
             raise ValueError(f"Invalid mount id in {path}: {mount_id!r}")
@@ -76,15 +85,45 @@ def load_cache_layout(layout_path: Path | None = None) -> list[dict]:
         seen_ids.add(mount_id)
         if (
             not isinstance(target, str)
-            or not target.startswith("/")
+            or "\x00" in target
+            or not target.startswith(ALLOWED_TARGET_PREFIXES)
+            or posixpath.normpath(target) != target
             or ".." in Path(target).parts
         ):
             raise ValueError(f"Invalid target path for {mount_id}: {target!r}")
+        if target in seen_targets:
+            raise ValueError(f"Duplicate target path in {path}: {target!r}")
+        seen_targets.add(target)
+        if not isinstance(mode, str) or not MODE_RE.fullmatch(mode):
+            raise ValueError(f"Invalid mode for {mount_id}: {mode!r}")
+        if env_name is not None and (
+            not isinstance(env_name, str) or not ENV_NAME_RE.fullmatch(env_name)
+        ):
+            raise ValueError(f"Invalid env name for {mount_id}: {env_name!r}")
         if not isinstance(prune_spec, dict):
             raise TypeError(f"Missing prune policy for {mount_id}")
         strategy = prune_spec.get("strategy")
         if strategy not in SUPPORTED_STRATEGIES:
             raise ValueError(f"Unsupported prune strategy for {mount_id}: {strategy!r}")
+        raw_max_bytes = prune_spec.get("maxBytes")
+        if raw_max_bytes is not None and (
+            isinstance(raw_max_bytes, bool)
+            or not isinstance(raw_max_bytes, int)
+            or raw_max_bytes <= 0
+        ):
+            raise ValueError(
+                f"Invalid prune.maxBytes for {mount_id}: {raw_max_bytes!r}"
+            )
+        raw_max_age = prune_spec.get("maxAgeDays")
+        if raw_max_age is not None and (
+            isinstance(raw_max_age, bool)
+            or not isinstance(raw_max_age, (int, float))
+            or not math.isfinite(raw_max_age)
+            or raw_max_age <= 0
+        ):
+            raise ValueError(
+                f"Invalid prune.maxAgeDays for {mount_id}: {raw_max_age!r}"
+            )
         validated.append(item)
     return validated
 
@@ -97,6 +136,16 @@ def _is_plain_dir(path: Path) -> bool:
     return stat.S_ISDIR(st.st_mode)
 
 
+def _path_absent(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _unlock_plain_dir_mode(path: Path) -> None:
     flags = os.O_RDONLY | os.O_CLOEXEC
     if hasattr(os, "O_DIRECTORY"):
@@ -105,6 +154,39 @@ def _unlock_plain_dir_mode(path: Path) -> None:
         flags |= os.O_NOFOLLOW
     try:
         fd = os.open(path, flags)
+    except PermissionError:
+        if not hasattr(os, "O_PATH"):
+            return
+        path_flags = os.O_PATH | os.O_CLOEXEC
+        if hasattr(os, "O_DIRECTORY"):
+            path_flags |= os.O_DIRECTORY
+        if hasattr(os, "O_NOFOLLOW"):
+            path_flags |= os.O_NOFOLLOW
+        try:
+            pfd = os.open(path, path_flags)
+        except OSError:
+            return
+        try:
+            st = os.fstat(pfd)
+            if stat.S_ISDIR(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o700) != 0o700:
+                new_mode = stat.S_IMODE(st.st_mode) | 0o700
+                try:
+                    os.chmod(f"/proc/self/fd/{pfd}", new_mode)
+                except OSError:
+                    try:
+                        cur = os.lstat(path)
+                        if stat.S_ISDIR(cur.st_mode) and (cur.st_dev, cur.st_ino) == (
+                            st.st_dev,
+                            st.st_ino,
+                        ):
+                            os.chmod(path, new_mode)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        finally:
+            os.close(pfd)
+        return
     except OSError:
         return
     try:
@@ -117,6 +199,16 @@ def _unlock_plain_dir_mode(path: Path) -> None:
         os.close(fd)
 
 
+def _scandir_dir(path: Path, *, dry_run: bool) -> list[os.DirEntry]:
+    try:
+        return list(os.scandir(path))
+    except PermissionError:
+        if dry_run:
+            raise
+        _unlock_plain_dir_mode(path)
+        return list(os.scandir(path))
+
+
 def tree_bytes(root: Path, *, dry_run: bool = False) -> int:
     if not _is_plain_dir(root):
         return 0
@@ -125,15 +217,7 @@ def tree_bytes(root: Path, *, dry_run: bool = False) -> int:
     while stack:
         current = stack.pop()
         try:
-            entries = list(os.scandir(current))
-        except PermissionError:
-            if dry_run:
-                continue
-            _unlock_plain_dir_mode(current)
-            try:
-                entries = list(os.scandir(current))
-            except OSError:
-                continue
+            entries = _scandir_dir(current, dry_run=dry_run)
         except OSError:
             continue
         for entry in entries:
@@ -150,56 +234,104 @@ def tree_bytes(root: Path, *, dry_run: bool = False) -> int:
     return total
 
 
-def safe_remove_entry(target: Path, *, dry_run: bool) -> int:
+def _safe_remove_entry(target: Path, *, dry_run: bool) -> tuple[int, bool]:
     try:
         st = os.lstat(target)
+    except FileNotFoundError:
+        return 0, True
     except OSError:
-        return 0
+        return 0, False
 
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         size = st.st_size if stat.S_ISREG(st.st_mode) else 0
-        if not dry_run:
+        if dry_run:
+            return size, True
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            return 0, True
+        except PermissionError:
+            _unlock_plain_dir_mode(target.parent)
             try:
                 os.unlink(target)
-            except PermissionError:
-                _unlock_plain_dir_mode(target.parent)
-                try:
-                    os.unlink(target)
-                except OSError:
-                    return 0
+            except FileNotFoundError:
+                return 0, True
             except OSError:
-                return 0
-        return size
+                return 0, False
+        except OSError:
+            return 0, False
+        return size, True
 
     reclaimed = 0
+    ok = True
     if not dry_run:
         _unlock_plain_dir_mode(target)
     try:
-        children = list(os.scandir(target))
+        children = _scandir_dir(target, dry_run=dry_run)
+    except FileNotFoundError:
+        return 0, True
     except OSError:
-        return 0
+        return 0, False
     for child in children:
-        reclaimed += safe_remove_entry(Path(child.path), dry_run=dry_run)
+        child_reclaimed, child_ok = _safe_remove_entry(
+            Path(child.path), dry_run=dry_run
+        )
+        reclaimed += child_reclaimed
+        if not child_ok:
+            ok = False
     if not dry_run:
         try:
             os.rmdir(target)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except PermissionError:
+            _unlock_plain_dir_mode(target.parent)
+            try:
+                os.rmdir(target)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                ok = False
+        except OSError:
+            ok = False
+    return reclaimed, ok
+
+
+def safe_remove_entry(target: Path, *, dry_run: bool) -> int:
+    reclaimed, _ = _safe_remove_entry(target, dry_run=dry_run)
     return reclaimed
 
 
-def safe_clear_dir_contents(directory: Path, *, dry_run: bool) -> int:
+def _safe_clear_dir_contents(directory: Path, *, dry_run: bool) -> tuple[int, bool]:
     if not _is_plain_dir(directory):
-        return 0
+        return 0, False
     if not dry_run:
         _unlock_plain_dir_mode(directory)
     try:
-        children = list(os.scandir(directory))
+        children = _scandir_dir(directory, dry_run=dry_run)
     except OSError:
-        return 0
+        return 0, False
     reclaimed = 0
+    ok = True
     for child in children:
-        reclaimed += safe_remove_entry(Path(child.path), dry_run=dry_run)
+        child_reclaimed, child_ok = _safe_remove_entry(
+            Path(child.path), dry_run=dry_run
+        )
+        reclaimed += child_reclaimed
+        if not child_ok:
+            ok = False
+    if not dry_run and ok:
+        try:
+            with os.scandir(directory) as remaining:
+                if any(True for _ in remaining):
+                    ok = False
+        except OSError:
+            ok = False
+    return reclaimed, ok
+
+
+def safe_clear_dir_contents(directory: Path, *, dry_run: bool) -> int:
+    reclaimed, _ = _safe_clear_dir_contents(directory, dry_run=dry_run)
     return reclaimed
 
 
@@ -243,7 +375,10 @@ def prune_nix_cache(
     staging_dir = cache_dir / ".staging"
     nar_dir = cache_dir / "nar"
     if not dry_run and os.access(cache_dir, os.W_OK | os.X_OK):
-        staging_dir.mkdir(mode=0o755, exist_ok=True)
+        try:
+            staging_dir.mkdir(mode=0o755, exist_ok=True)
+        except OSError:
+            pass
 
     stale_tmp_count, stale_tmp_bytes = state.sweep_stale_staging(
         staging_dir,
@@ -276,29 +411,39 @@ def prune_nix_cache(
         except OSError:
             pass
 
+    nar_sweep_safe = True
     narinfos: list[NarInfoEntry] = []
     try:
-        for entry in os.scandir(cache_dir):
-            if not entry.name.endswith(".narinfo"):
-                continue
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                if not dry_run:
-                    try:
-                        os.unlink(entry.path)
-                    except OSError:
-                        pass
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            parsed = _parse_narinfo_file(Path(entry.path), st)
-            if parsed is not None:
-                narinfos.append(parsed)
+        cache_entries = list(os.scandir(cache_dir))
     except OSError:
-        pass
+        cache_entries = []
+        nar_sweep_safe = False
+
+    for entry in cache_entries:
+        if not entry.name.endswith(".narinfo"):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            nar_sweep_safe = False
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            if not dry_run:
+                try:
+                    os.unlink(entry.path)
+                except OSError:
+                    pass
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        entry_path = Path(entry.path)
+        parsed = _parse_narinfo_file(entry_path, st)
+        if parsed is not None:
+            narinfos.append(parsed)
+        elif not _path_absent(entry_path):
+            nar_sweep_safe = False
 
     evicted: list[NarInfoEntry] = []
     surviving: list[NarInfoEntry] = []
@@ -309,96 +454,181 @@ def prune_nix_cache(
         else:
             surviving.append(rec)
 
-    if max_bytes > 0:
+    if max_bytes > 0 and surviving:
         low_watermark = int(max_bytes * 0.8)
+        nar_refcounts: dict[str, int] = {}
+        referenced_bytes = 0
+        for item in surviving:
+            referenced_bytes += item.info_size
+            prev_count = nar_refcounts.get(item.nar_name, 0)
+            nar_refcounts[item.nar_name] = prev_count + 1
+            if prev_count == 0 and item.nar_name in nar_files:
+                referenced_bytes += nar_files[item.nar_name][1]
 
-        def referenced_bytes(items: list[NarInfoEntry]) -> int:
-            unique_nars = {item.nar_name for item in items}
-            return sum(
-                nar_files[name][1] for name in unique_nars if name in nar_files
-            ) + sum(item.info_size for item in items)
-
-        if referenced_bytes(surviving) > max_bytes:
+        if referenced_bytes > max_bytes:
             surviving.sort(key=lambda item: (item.mtime, item.store_hash))
-            while surviving and referenced_bytes(surviving) > low_watermark:
-                evicted.append(surviving.pop(0))
+            keep_from = 0
+            total_surviving = len(surviving)
+            while keep_from < total_surviving and referenced_bytes > low_watermark:
+                rec = surviving[keep_from]
+                keep_from += 1
+                evicted.append(rec)
+                referenced_bytes -= rec.info_size
+                remaining_refs = nar_refcounts[rec.nar_name] - 1
+                nar_refcounts[rec.nar_name] = remaining_refs
+                if remaining_refs == 0 and rec.nar_name in nar_files:
+                    referenced_bytes -= nar_files[rec.nar_name][1]
+            surviving = surviving[keep_from:]
 
     reclaimed_bytes = stale_tmp_bytes
     tombstoned_count = 0
     unlinked_info_count = 0
+    protected_nars: set[str] = set()
+    evicted_succeeded: list[NarInfoEntry] = []
+    failed_evictions: list[NarInfoEntry] = []
 
     for rec in evicted:
+        if dry_run:
+            if idle:
+                unlinked_info_count += 1
+                reclaimed_bytes += rec.info_size
+            else:
+                tombstoned_count += 1
+            evicted_succeeded.append(rec)
+            continue
+
         if idle:
+            try:
+                rec.path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                failed_evictions.append(rec)
+                continue
             unlinked_info_count += 1
             reclaimed_bytes += rec.info_size
-            if not dry_run:
-                rec.path.unlink(missing_ok=True)
+            evicted_succeeded.append(rec)
         else:
+            if not _is_plain_dir(staging_dir):
+                failed_evictions.append(rec)
+                continue
+            tombstone = staging_dir / f"gc-{rec.store_hash}.narinfo"
+            try:
+                os.replace(rec.path, tombstone)
+            except FileNotFoundError:
+                if not _path_absent(rec.path):
+                    failed_evictions.append(rec)
+                continue
+            except OSError:
+                failed_evictions.append(rec)
+                continue
             tombstoned_count += 1
-            if not dry_run and _is_plain_dir(staging_dir):
-                tombstone = staging_dir / f"gc-{rec.store_hash}.narinfo"
+            evicted_succeeded.append(rec)
+            try:
+                os.utime(tombstone, (now, now))
+            except OSError:
+                protected_nars.add(rec.nar_name)
+
+    surviving.extend(failed_evictions)
+    protected_nars.update(rec.nar_name for rec in surviving)
+
+    expired_tombstones = 0
+    staging_entries: list[os.DirEntry] | None = None
+    try:
+        staging_st = os.lstat(staging_dir)
+    except FileNotFoundError:
+        staging_entries = []
+    except OSError:
+        nar_sweep_safe = False
+    else:
+        if stat.S_ISDIR(staging_st.st_mode):
+            try:
+                staging_entries = list(os.scandir(staging_dir))
+            except OSError:
+                nar_sweep_safe = False
+        else:
+            staging_entries = []
+
+    for entry in staging_entries or ():
+        if not (entry.name.startswith("gc-") and entry.name.endswith(".narinfo")):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if not idle:
+                nar_sweep_safe = False
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            if not dry_run:
                 try:
-                    os.replace(rec.path, tombstone)
-                    os.utime(tombstone, (now, now))
+                    os.unlink(entry.path)
                 except OSError:
                     pass
-
-    protected_nars = {rec.nar_name for rec in surviving}
-    expired_tombstones = 0
-    if _is_plain_dir(staging_dir):
-        try:
-            for entry in os.scandir(staging_dir):
-                if not (
-                    entry.name.startswith("gc-") and entry.name.endswith(".narinfo")
-                ):
-                    continue
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        entry_path = Path(entry.path)
+        if not idle and (now - st.st_mtime) < grace_seconds:
+            parsed = _parse_narinfo_file(entry_path, st)
+            if parsed is not None:
+                protected_nars.add(parsed.nar_name)
+            elif not _path_absent(entry_path):
+                nar_sweep_safe = False
+        else:
+            if dry_run:
+                expired_tombstones += 1
+                reclaimed_bytes += st.st_size
+            else:
                 try:
-                    st = entry.stat(follow_symlinks=False)
+                    os.unlink(entry.path)
+                except FileNotFoundError:
+                    pass
                 except OSError:
-                    continue
-                if stat.S_ISLNK(st.st_mode):
-                    if not dry_run:
-                        try:
-                            os.unlink(entry.path)
-                        except OSError:
-                            pass
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                if not idle and (now - st.st_mtime) < grace_seconds:
-                    parsed = _parse_narinfo_file(Path(entry.path), st)
+                    parsed = _parse_narinfo_file(entry_path, st)
                     if parsed is not None:
                         protected_nars.add(parsed.nar_name)
+                    elif not _path_absent(entry_path):
+                        nar_sweep_safe = False
                 else:
                     expired_tombstones += 1
                     reclaimed_bytes += st.st_size
-                    if not dry_run:
-                        try:
-                            os.unlink(entry.path)
-                        except OSError:
-                            pass
-        except OSError:
-            pass
 
     if not idle and dry_run:
-        for rec in evicted:
+        for rec in evicted_succeeded:
             protected_nars.add(rec.nar_name)
 
     removed_nars = 0
-    for nar_name, (nar_path, nar_size, nar_ctime) in nar_files.items():
-        if nar_name in protected_nars:
-            continue
-        if not idle and (now - nar_ctime) < grace_seconds:
-            continue
-        removed_nars += 1
-        reclaimed_bytes += nar_size
-        if not dry_run:
-            nar_path.unlink(missing_ok=True)
+    if nar_sweep_safe:
+        for nar_name, (nar_path, nar_size, nar_ts) in nar_files.items():
+            if nar_name in protected_nars:
+                continue
+            if not idle and (now - nar_ts) < grace_seconds:
+                continue
+            if not dry_run:
+                if not idle:
+                    try:
+                        fresh_st = os.lstat(nar_path)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(fresh_st.st_mode):
+                        continue
+                    if (
+                        now - max(fresh_st.st_ctime, fresh_st.st_mtime)
+                    ) < grace_seconds:
+                        continue
+                try:
+                    nar_path.unlink()
+                except OSError:
+                    continue
+            removed_nars += 1
+            reclaimed_bytes += nar_size
 
     return {
         "present": True,
         "strategy": "nix-tombstone",
-        "evictedNarinfos": len(evicted),
+        "evictedNarinfos": len(evicted_succeeded),
         "tombstonedNarinfos": tombstoned_count,
         "removedNarinfos": unlinked_info_count + expired_tombstones,
         "removedNars": removed_nars,
@@ -461,8 +691,9 @@ def prune_uv_cache(
     reclaimed = max(0, before - after)
     reset = False
     if idle and max_bytes > 0 and after > max_bytes:
-        reclaimed += safe_clear_dir_contents(uv_dir, dry_run=dry_run)
-        reset = True
+        reset_reclaimed, reset_ok = _safe_clear_dir_contents(uv_dir, dry_run=dry_run)
+        reclaimed += reset_reclaimed
+        reset = True if dry_run else reset_ok
     return {
         "present": True,
         "strategy": "uv",
@@ -472,52 +703,193 @@ def prune_uv_cache(
     }
 
 
+def _is_valid_internal_symlink(
+    link_path: Path, root_real: Path, pool_root: Path | None = None
+) -> bool:
+    """Return True iff link_path resolves strictly within root_real to an existing target."""
+    try:
+        rel_link = link_path.relative_to(root_real)
+    except ValueError:
+        return False
+
+    root_prefixes = [root_real.parts]
+    if pool_root is not None and pool_root.parts != root_real.parts:
+        root_prefixes.append(pool_root.parts)
+
+    def _strip_root_prefix(abs_target: str) -> list[str] | None:
+        parts = Path(abs_target).parts
+        for prefix in root_prefixes:
+            if len(parts) >= len(prefix) and parts[: len(prefix)] == prefix:
+                return list(parts[len(prefix) :])
+        return None
+
+    try:
+        first_raw = os.readlink(link_path)
+    except OSError:
+        return False
+    if not first_raw:
+        return False
+
+    must_be_dir = first_raw.endswith("/")
+    if os.path.isabs(first_raw):
+        initial = _strip_root_prefix(first_raw)
+        if initial is None:
+            return False
+        cur: list[str] = []
+        queue = deque(p for p in initial if p and p != ".")
+    else:
+        cur = list(rel_link.parent.parts)
+        queue = deque(p for p in first_raw.split("/") if p and p != ".")
+
+    hops = 0
+    while queue:
+        seg = queue.popleft()
+        if seg == ".":
+            continue
+        if seg == "..":
+            if not cur:
+                return False
+            cur.pop()
+            continue
+        cand = root_real.joinpath(*cur, seg)
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > 40:
+                return False
+            try:
+                target_raw = os.readlink(cand)
+            except OSError:
+                return False
+            if not target_raw:
+                return False
+            if not queue and target_raw.endswith("/"):
+                must_be_dir = True
+            if os.path.isabs(target_raw):
+                stripped = _strip_root_prefix(target_raw)
+                if stripped is None:
+                    return False
+                cur = []
+                for part in reversed([p for p in stripped if p and p != "."]):
+                    queue.appendleft(part)
+            else:
+                for part in reversed(
+                    [p for p in target_raw.split("/") if p and p != "."]
+                ):
+                    queue.appendleft(part)
+        else:
+            if queue and not stat.S_ISDIR(st.st_mode):
+                return False
+            cur.append(seg)
+
+    final_path = root_real.joinpath(*cur) if cur else root_real
+    try:
+        final_st = os.lstat(final_path)
+    except OSError:
+        return False
+    return not must_be_dir or stat.S_ISDIR(final_st.st_mode)
+
+
 def prune_expired_files(
     directory: Path, *, max_age_days: float, dry_run: bool, now: float
 ) -> int:
     if not _is_plain_dir(directory) or max_age_days <= 0:
         return 0
-    cutoff = max_age_days * 86400.0
-    reclaimed = 0
     try:
-        entries = list(os.scandir(directory))
+        root_real = directory.resolve(strict=True)
     except OSError:
         return 0
-    for entry in entries:
-        child = Path(entry.path)
+    cutoff = max_age_days * 86400.0
+    reclaimed = 0
+    symlinks: list[Path] = []
+    subdirs_postorder: list[Path] = []
+
+    def _walk(current: Path) -> None:
+        nonlocal reclaimed
         try:
-            st = entry.stat(follow_symlinks=False)
+            entries = _scandir_dir(current, dry_run=dry_run)
         except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            if not dry_run:
+            return
+        for entry in entries:
+            child = Path(entry.path)
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                symlinks.append(child)
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                _walk(child)
+                subdirs_postorder.append(child)
+            elif stat.S_ISREG(st.st_mode):
+                effective_ts = max(st.st_mtime, st.st_ctime)
+                if (now - effective_ts) > cutoff:
+                    reclaimed += safe_remove_entry(child, dry_run=dry_run)
+
+    _walk(root_real)
+
+    if not dry_run:
+        remaining_symlinks = symlinks
+        remaining_subdirs = subdirs_postorder
+        while remaining_symlinks or remaining_subdirs:
+            next_symlinks: list[Path] = []
+            removed_any = False
+            for link_path in remaining_symlinks:
+                if _is_valid_internal_symlink(link_path, root_real, directory):
+                    next_symlinks.append(link_path)
+                else:
+                    _, unlinked = _safe_remove_entry(link_path, dry_run=False)
+                    if unlinked:
+                        removed_any = True
+            next_subdirs: list[Path] = []
+            for subdir in remaining_subdirs:
                 try:
-                    os.unlink(child)
+                    os.rmdir(subdir)
+                except FileNotFoundError:
+                    removed_any = True
+                except PermissionError:
+                    _unlock_plain_dir_mode(subdir.parent)
+                    try:
+                        os.rmdir(subdir)
+                    except FileNotFoundError:
+                        removed_any = True
+                    except OSError:
+                        next_subdirs.append(subdir)
+                    else:
+                        removed_any = True
                 except OSError:
-                    pass
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            reclaimed += prune_expired_files(
-                child, max_age_days=max_age_days, dry_run=dry_run, now=now
-            )
-            if not dry_run:
-                try:
-                    os.rmdir(child)
-                except OSError:
-                    pass
-        elif stat.S_ISREG(st.st_mode) and (now - st.st_mtime) > cutoff:
-            reclaimed += safe_remove_entry(child, dry_run=dry_run)
+                    next_subdirs.append(subdir)
+                else:
+                    removed_any = True
+            if not removed_any:
+                break
+            remaining_symlinks = next_symlinks
+            remaining_subdirs = next_subdirs
     return reclaimed
 
 
-def _dir_reference_mtime(directory: Path, fallback_mtime: float) -> float:
+def _dir_reference_mtime(
+    directory: Path, fallback_mtime: float, *, dry_run: bool = False
+) -> float:
     marker = directory / ".cargo-ok"
     try:
         st = os.lstat(marker)
-        if stat.S_ISREG(st.st_mode):
-            return st.st_mtime
+    except PermissionError:
+        if dry_run:
+            return fallback_mtime
+        _unlock_plain_dir_mode(directory)
+        try:
+            st = os.lstat(marker)
+        except OSError:
+            return fallback_mtime
     except OSError:
-        pass
+        return fallback_mtime
+    if stat.S_ISREG(st.st_mode):
+        return st.st_mtime
     return fallback_mtime
 
 
@@ -543,6 +915,7 @@ def prune_cargo_cache(
     reclaimed = 0
     removed_trees = 0
     removed_crates = 0
+    removed_src_paths: set[Path] = set()
     cutoff = max_age_days * 86400.0
 
     for unpacked_parent in (
@@ -552,7 +925,7 @@ def prune_cargo_cache(
         if not _is_plain_dir(unpacked_parent):
             continue
         try:
-            index_dirs = list(os.scandir(unpacked_parent))
+            index_dirs = _scandir_dir(unpacked_parent, dry_run=dry_run)
         except OSError:
             continue
         for idx_entry in index_dirs:
@@ -567,7 +940,7 @@ def prune_cargo_cache(
             if not stat.S_ISDIR(idx_st.st_mode):
                 continue
             try:
-                pkg_entries = list(os.scandir(idx_path))
+                pkg_entries = _scandir_dir(idx_path, dry_run=dry_run)
             except OSError:
                 continue
             for pkg_entry in pkg_entries:
@@ -581,16 +954,23 @@ def prune_cargo_cache(
                     continue
                 if not stat.S_ISDIR(pkg_st.st_mode):
                     continue
-                ref_mtime = _dir_reference_mtime(pkg_path, pkg_st.st_mtime)
+                ref_mtime = _dir_reference_mtime(
+                    pkg_path, pkg_st.st_mtime, dry_run=dry_run
+                )
                 if max_age_days > 0 and (now - ref_mtime) > cutoff:
-                    reclaimed += safe_remove_entry(pkg_path, dry_run=dry_run)
-                    removed_trees += 1
+                    removed_bytes, removed_ok = _safe_remove_entry(
+                        pkg_path, dry_run=dry_run
+                    )
+                    reclaimed += removed_bytes
+                    if dry_run or removed_ok:
+                        removed_trees += 1
+                        removed_src_paths.add(pkg_path)
 
     cache_root = cargo_home / "registry" / "cache"
     if max_bytes > 0 and _is_plain_dir(cache_root):
         crate_records: list[tuple[float, str, Path, int, str]] = []
         try:
-            idx_entries = list(os.scandir(cache_root))
+            idx_entries = _scandir_dir(cache_root, dry_run=dry_run)
         except OSError:
             idx_entries = []
         for idx_entry in idx_entries:
@@ -598,7 +978,7 @@ def prune_cargo_cache(
             if not _is_plain_dir(idx_path):
                 continue
             try:
-                files = list(os.scandir(idx_path))
+                files = _scandir_dir(idx_path, dry_run=dry_run)
             except OSError:
                 continue
             for f_entry in files:
@@ -626,14 +1006,25 @@ def prune_cargo_cache(
             for _, crate_name, crate_path, crate_size, idx_name in crate_records:
                 if total_crate_bytes <= low_watermark:
                     break
-                reclaimed += safe_remove_entry(crate_path, dry_run=dry_run)
-                total_crate_bytes -= crate_size
-                removed_crates += 1
+                crate_reclaimed, crate_ok = _safe_remove_entry(
+                    crate_path, dry_run=dry_run
+                )
+                reclaimed += crate_reclaimed
+                if dry_run or crate_ok:
+                    total_crate_bytes -= crate_size
+                    removed_crates += 1
                 stem = crate_name.removesuffix(".crate")
                 matching_src = cargo_home / "registry" / "src" / idx_name / stem
-                if _is_plain_dir(matching_src):
-                    reclaimed += safe_remove_entry(matching_src, dry_run=dry_run)
-                    removed_trees += 1
+                if matching_src not in removed_src_paths and _is_plain_dir(
+                    matching_src
+                ):
+                    src_reclaimed, src_ok = _safe_remove_entry(
+                        matching_src, dry_run=dry_run
+                    )
+                    reclaimed += src_reclaimed
+                    if dry_run or src_ok:
+                        removed_trees += 1
+                        removed_src_paths.add(matching_src)
 
     return {
         "present": True,
@@ -655,19 +1046,44 @@ def prune_npm_cache(
 ) -> dict:
     if not _is_plain_dir(npm_dir):
         return {"present": False, "strategy": "npm", "reclaimedBytes": 0}
-    reclaimed = prune_expired_files(
+    age_reclaimed = prune_expired_files(
         npm_dir / "_logs", max_age_days=max_age_days, dry_run=dry_run, now=now
     )
+    reclaimed = age_reclaimed
     reset = False
-    if idle and max_bytes > 0 and tree_bytes(npm_dir, dry_run=dry_run) > max_bytes:
-        reclaimed += safe_clear_dir_contents(npm_dir, dry_run=dry_run)
-        reset = True
+    if idle and max_bytes > 0:
+        current_bytes = tree_bytes(npm_dir, dry_run=dry_run)
+        effective_bytes = (
+            max(0, current_bytes - age_reclaimed) if dry_run else current_bytes
+        )
+        if effective_bytes > max_bytes:
+            reset_reclaimed, reset_ok = _safe_clear_dir_contents(
+                npm_dir, dry_run=dry_run
+            )
+            reclaimed = reset_reclaimed if dry_run else age_reclaimed + reset_reclaimed
+            reset = True if dry_run else reset_ok
     return {
         "present": True,
         "strategy": "npm",
         "quotaReset": reset,
         "reclaimedBytes": reclaimed,
     }
+
+
+def _resolve_plain_subpath(
+    root: Path, rel: str, *, dry_run: bool
+) -> tuple[Path | None, bool]:
+    cur = root
+    parts = Path(rel).parts
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return cur, False
+        if not _is_plain_dir(cur):
+            return None, True
+        if not dry_run:
+            _unlock_plain_dir_mode(cur)
+    return cur / parts[-1], True
 
 
 def prune_gradle_cache(
@@ -689,12 +1105,12 @@ def prune_gradle_cache(
             "reclaimedBytes": 0,
         }
 
-    reclaimed = 0
+    age_reclaimed = 0
     daemon_root = gradle_dir / "daemon"
     cutoff = max_age_days * 86400.0
     if max_age_days > 0 and _is_plain_dir(daemon_root):
         try:
-            ver_entries = list(os.scandir(daemon_root))
+            ver_entries = _scandir_dir(daemon_root, dry_run=dry_run)
         except OSError:
             ver_entries = []
         for ver_entry in ver_entries:
@@ -705,7 +1121,7 @@ def prune_gradle_cache(
             if not _is_plain_dir(ver_path):
                 continue
             try:
-                log_entries = list(os.scandir(ver_path))
+                log_entries = _scandir_dir(ver_path, dry_run=dry_run)
             except OSError:
                 continue
             for log_entry in log_entries:
@@ -721,17 +1137,42 @@ def prune_gradle_cache(
                     and log_entry.name.endswith(".out.log")
                     and (now - st.st_mtime) > cutoff
                 ):
-                    reclaimed += safe_remove_entry(log_path, dry_run=dry_run)
+                    age_reclaimed += safe_remove_entry(log_path, dry_run=dry_run)
 
+    reclaimed = age_reclaimed
     reset = False
-    if max_bytes > 0 and tree_bytes(gradle_dir, dry_run=dry_run) > max_bytes:
-        for sub_rel in GRADLE_RECLAIMABLE_SUBDIRS:
-            sub_dir = gradle_dir / sub_rel
-            if sub_dir.is_symlink():
-                reclaimed += safe_remove_entry(sub_dir, dry_run=dry_run)
-            elif _is_plain_dir(sub_dir):
-                reclaimed += safe_clear_dir_contents(sub_dir, dry_run=dry_run)
-        reset = True
+    if max_bytes > 0:
+        current_bytes = tree_bytes(gradle_dir, dry_run=dry_run)
+        effective_bytes = (
+            max(0, current_bytes - age_reclaimed) if dry_run else current_bytes
+        )
+        if effective_bytes > max_bytes:
+            reset_reclaimed = 0
+            all_ok = True
+            for sub_rel in GRADLE_RECLAIMABLE_SUBDIRS:
+                sub_target, safe_intermediate = _resolve_plain_subpath(
+                    gradle_dir, sub_rel, dry_run=dry_run
+                )
+                if sub_target is None:
+                    continue
+                if not safe_intermediate or sub_target.is_symlink():
+                    removed_bytes, removed_ok = _safe_remove_entry(
+                        sub_target, dry_run=dry_run
+                    )
+                    reset_reclaimed += removed_bytes
+                    if not removed_ok:
+                        all_ok = False
+                elif _is_plain_dir(sub_target):
+                    removed_bytes, removed_ok = _safe_clear_dir_contents(
+                        sub_target, dry_run=dry_run
+                    )
+                    reset_reclaimed += removed_bytes
+                    if not removed_ok:
+                        all_ok = False
+                elif not _path_absent(sub_target):
+                    all_ok = False
+            reclaimed = reset_reclaimed if dry_run else age_reclaimed + reset_reclaimed
+            reset = True if dry_run else all_ok
 
     return {
         "present": True,
@@ -759,13 +1200,22 @@ def prune_idle_age_and_quota(
             "skipped": "active_containers",
             "reclaimedBytes": 0,
         }
-    reclaimed = prune_expired_files(
+    age_reclaimed = prune_expired_files(
         pool_dir, max_age_days=max_age_days, dry_run=dry_run, now=now
     )
+    reclaimed = age_reclaimed
     reset = False
-    if max_bytes > 0 and tree_bytes(pool_dir, dry_run=dry_run) > max_bytes:
-        reclaimed += safe_clear_dir_contents(pool_dir, dry_run=dry_run)
-        reset = True
+    if max_bytes > 0:
+        current_bytes = tree_bytes(pool_dir, dry_run=dry_run)
+        effective_bytes = (
+            max(0, current_bytes - age_reclaimed) if dry_run else current_bytes
+        )
+        if effective_bytes > max_bytes:
+            reset_reclaimed, reset_ok = _safe_clear_dir_contents(
+                pool_dir, dry_run=dry_run
+            )
+            reclaimed = reset_reclaimed if dry_run else age_reclaimed + reset_reclaimed
+            reset = True if dry_run else reset_ok
     return {
         "present": True,
         "strategy": "idle-age-and-quota",
@@ -793,8 +1243,8 @@ def prune_idle_quota_reset(
     reclaimed = 0
     reset = False
     if max_bytes > 0 and tree_bytes(pool_dir, dry_run=dry_run) > max_bytes:
-        reclaimed = safe_clear_dir_contents(pool_dir, dry_run=dry_run)
-        reset = True
+        reclaimed, reset_ok = _safe_clear_dir_contents(pool_dir, dry_run=dry_run)
+        reset = True if dry_run else reset_ok
     return {
         "present": True,
         "strategy": "idle-quota-reset",

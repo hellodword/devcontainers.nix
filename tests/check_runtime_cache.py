@@ -275,6 +275,16 @@ def test_concurrent_single_path_publish(
     assert len(nar_files) == 1
     assert os.lstat(nar_files[0]).st_nlink == 1
 
+    # End-to-end NAR reuse: backdating an existing NAR and republishing refreshes its timestamp.
+    ancient_nar_ts = time.time() - 7200.0
+    os.utime(nar_files[0], (ancient_nar_ts, ancient_nar_ts))
+    narinfo_path.unlink()
+    before_republish = time.time() - 1.0
+    _run_post_build_worker((hook_str, str(cache_dir), store_root, ""))
+    assert narinfo_path.is_file()
+    reused_nar_st = os.lstat(nar_files[0])
+    assert max(reused_nar_st.st_ctime, reused_nar_st.st_mtime) >= before_republish
+
     # Verify Nix itself parses and validates the published entry in a read-only file:// store.
     xdg_cache = work_dir / "nix-client-cache"
     xdg_cache.mkdir(parents=True, exist_ok=True)
@@ -348,7 +358,8 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
         state.NIX_CACHE_INFO_TEXT, encoding="utf-8"
     )
 
-    now = time.time()
+    real_now = time.time()
+    now = real_now + 45 * 86400.0
     old_mtime = now - 45 * 86400.0
     recent_mtime = now - 2 * 86400.0
 
@@ -524,8 +535,10 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
     assert not old_crate_src.exists()
     assert new_crate_src.exists()
     assert "go-mod" in idle_res["resetPools"], idle_res
+    assert "go-build" in idle_res["resetPools"], idle_res
     assert "gradle" in idle_res["resetPools"], idle_res
     assert not gomod_ro.exists()
+    assert not gobuild_locked.exists()
     assert not pip_old.exists()
     assert pip_new.exists()
     assert not gradle_old_log.exists()
@@ -539,6 +552,734 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
 
     assert sentinel_file.read_text(encoding="utf-8") == "DO_NOT_TOUCH\n"
     assert stat.S_IMODE(os.lstat(sentinel_file).st_mode) == 0o600
+
+
+def test_internal_symlinks_and_archive_mtime(work_dir: Path) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    sentinel_dir = work_dir / "host-sentinel"
+    sentinel_dir.mkdir()
+    sentinel_file = sentinel_dir / "secret.key"
+    sentinel_file.write_text("KEEP\n", encoding="utf-8")
+
+    pool_dir = work_dir / "playwright"
+    lib_dir = pool_dir / "chromium-1" / "lib"
+    fw_ver = pool_dir / "app" / "Frameworks" / "Foo.framework" / "Versions" / "A"
+    archive_dir = pool_dir / "archive-bundle"
+    escape_sub = pool_dir / "sub"
+    for directory in (lib_dir, fw_ver, archive_dir, escape_sub):
+        directory.mkdir(parents=True)
+
+    real_now = time.time()
+    future_now = real_now + 61 * 86400.0
+    fresh_mtime = future_now - 2 * 86400.0
+
+    fresh_lib = lib_dir / "libfoo.so.1"
+    fresh_lib.write_bytes(b"l" * 256)
+    os.utime(fresh_lib, (fresh_mtime, fresh_mtime))
+    internal_rel_link = lib_dir / "libfoo.so"
+    os.symlink("libfoo.so.1", internal_rel_link)
+
+    fw_bin = fw_ver / "Foo"
+    fw_bin.write_bytes(b"f" * 128)
+    os.utime(fw_bin, (fresh_mtime, fresh_mtime))
+    fw_current = fw_ver.parent / "Current"
+    os.symlink("A", fw_current)
+    fw_top_link = fw_ver.parent.parent / "Foo"
+    os.symlink("Versions/Current/Foo", fw_top_link)
+
+    internal_abs_link = pool_dir / "abs-libfoo.so"
+    os.symlink(str(fresh_lib.resolve()), internal_abs_link)
+
+    # Freshly extracted archive file carrying a 1-year-old upstream mtime (st_ctime == real_now).
+    archive_file = archive_dir / "browser.bin"
+    archive_file.write_bytes(b"a" * 512)
+    upstream_old_mtime = real_now - 365 * 86400.0
+    os.utime(archive_file, (upstream_old_mtime, upstream_old_mtime))
+    archive_link = archive_dir / "browser"
+    os.symlink("browser.bin", archive_link)
+    archive_dir_link = pool_dir / "active-archive"
+    os.symlink("archive-bundle", archive_dir_link)
+
+    escape_abs = pool_dir / "escape-abs"
+    os.symlink(sentinel_file, escape_abs)
+    escape_rel = escape_sub / "escape-rel"
+    os.symlink("../../host-sentinel/secret.key", escape_rel)
+    bounce_link = pool_dir / "bounce"
+    os.symlink(
+        f"../{pool_dir.name}/chromium-1/lib/libfoo.so.1",
+        bounce_link,
+    )
+    dangling_link = pool_dir / "dangling"
+    os.symlink("does-not-exist.bin", dangling_link)
+    loop_a = pool_dir / "loop-a"
+    loop_b = pool_dir / "loop-b"
+    os.symlink("loop-b", loop_a)
+    os.symlink("loop-a", loop_b)
+
+    # Dry-run leaves every symlink and file untouched.
+    dry_res = cache_gc.prune_idle_age_and_quota(
+        pool_dir,
+        max_age_days=60.0,
+        max_bytes=0,
+        idle=True,
+        dry_run=True,
+        now=real_now + 10 * 86400.0,
+    )
+    assert dry_res["reclaimedBytes"] == 0, dry_res
+    for link in (escape_abs, escape_rel, bounce_link, dangling_link, loop_a, loop_b):
+        assert link.is_symlink(), link
+
+    # 10 days after extraction: archive file with 365d-old mtime survives due to local st_ctime;
+    # valid internal symlinks survive; escaping, bounce, dangling, and loop symlinks are removed.
+    res_10d = cache_gc.prune_idle_age_and_quota(
+        pool_dir,
+        max_age_days=60.0,
+        max_bytes=0,
+        idle=True,
+        dry_run=False,
+        now=real_now + 10 * 86400.0,
+    )
+    assert res_10d["reclaimedBytes"] == 0, res_10d
+    assert archive_file.is_file()
+    assert archive_link.is_symlink()
+    assert archive_dir_link.is_symlink()
+    for link in (internal_rel_link, fw_current, fw_top_link, internal_abs_link):
+        assert link.is_symlink(), link
+    for link in (escape_abs, escape_rel, bounce_link, dangling_link, loop_a, loop_b):
+        assert not link.is_symlink() and not link.exists(), link
+    assert sentinel_file.read_text(encoding="utf-8") == "KEEP\n"
+
+    # 61 days after extraction: archive file expires, its now-broken internal symlink, empty parent
+    # directory, and directory symlink pointing to that removed directory are cleaned up;
+    # fresh library and its internal symlinks remain intact.
+    res_61d = cache_gc.prune_idle_age_and_quota(
+        pool_dir,
+        max_age_days=60.0,
+        max_bytes=0,
+        idle=True,
+        dry_run=False,
+        now=future_now,
+    )
+    assert res_61d["reclaimedBytes"] == 512, res_61d
+    assert not archive_file.exists()
+    assert not archive_link.is_symlink()
+    assert not archive_dir.exists()
+    assert not archive_dir_link.is_symlink()
+    assert fresh_lib.is_file()
+    for link in (internal_rel_link, fw_current, fw_top_link, internal_abs_link):
+        assert link.is_symlink(), link
+
+
+def test_nix_gc_safety_nar_reuse_and_quota(work_dir: Path) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    real_now = time.time()
+    past_grace_now = real_now + 3600.0
+
+    def mk_nix_cache(name: str) -> Path:
+        root = work_dir / name
+        (root / "nar").mkdir(parents=True)
+        (root / ".staging").mkdir()
+        (root / "nix-cache-info").write_text(
+            state.NIX_CACHE_INFO_TEXT, encoding="utf-8"
+        )
+        return root
+
+    # 1. Incomplete scan of staging_dir or cache_dir must prevent NAR deletion.
+    scan_cache = mk_nix_cache("scan-error")
+    orphan_nar = scan_cache / "nar" / ("d" * 52 + ".nar.zst")
+    orphan_nar.write_bytes(b"n" * 1024)
+    os.chmod(scan_cache / ".staging", 0o000)
+    try:
+        res_staging_err = cache_gc.prune_nix_cache(
+            scan_cache,
+            max_age_days=30.0,
+            max_bytes=0,
+            grace_seconds=600.0,
+            idle=False,
+            dry_run=False,
+            now=past_grace_now,
+        )
+        assert res_staging_err["removedNars"] == 0, res_staging_err
+        assert orphan_nar.is_file()
+    finally:
+        os.chmod(scan_cache / ".staging", 0o755)
+
+    os.chmod(scan_cache, 0o000)
+    try:
+        res_cache_err = cache_gc.prune_nix_cache(
+            scan_cache,
+            max_age_days=30.0,
+            max_bytes=0,
+            grace_seconds=600.0,
+            idle=False,
+            dry_run=False,
+            now=past_grace_now,
+        )
+        assert res_cache_err["removedNars"] == 0, res_cache_err
+    finally:
+        os.chmod(scan_cache, 0o755)
+    assert orphan_nar.is_file()
+
+    # 2. Unparseable regular .narinfo must block NAR sweeping.
+    corrupt_info = scan_cache / ("9" * 32 + ".narinfo")
+    corrupt_info.write_text("StorePath: /nix/store/truncated\n", encoding="utf-8")
+    res_corrupt = cache_gc.prune_nix_cache(
+        scan_cache,
+        max_age_days=30.0,
+        max_bytes=0,
+        grace_seconds=600.0,
+        idle=True,
+        dry_run=False,
+        now=past_grace_now,
+    )
+    assert res_corrupt["removedNars"] == 0, res_corrupt
+    assert orphan_nar.is_file()
+    corrupt_info.unlink()
+
+    # Unparseable active tombstone within grace window must also block online NAR sweeping.
+    corrupt_tomb = scan_cache / ".staging" / ("gc-" + "8" * 32 + ".narinfo")
+    corrupt_tomb.write_text(
+        "StorePath: /nix/store/corrupt-tombstone\n", encoding="utf-8"
+    )
+    os.utime(corrupt_tomb, (past_grace_now - 10.0, past_grace_now - 10.0))
+    res_corrupt_tomb = cache_gc.prune_nix_cache(
+        scan_cache,
+        max_age_days=30.0,
+        max_bytes=0,
+        grace_seconds=600.0,
+        idle=False,
+        dry_run=False,
+        now=past_grace_now,
+    )
+    assert res_corrupt_tomb["removedNars"] == 0, res_corrupt_tomb
+    assert orphan_nar.is_file()
+    corrupt_tomb.unlink()
+
+    # 3. Failed online tombstoning / idle unlinking keeps .narinfo surviving and protects its NAR.
+    tomb_cache = mk_nix_cache("tombstone-fail")
+    protected_nar = tomb_cache / "nar" / ("e" * 52 + ".nar.zst")
+    protected_nar.write_bytes(b"p" * 1024)
+    old_info = tomb_cache / ("4" * 32 + ".narinfo")
+    old_info.write_text(
+        f"StorePath: /nix/store/{'4' * 32}-old\nURL: nar/{protected_nar.name}\n",
+        encoding="utf-8",
+    )
+    old_ts = past_grace_now - 45 * 86400.0
+    os.utime(old_info, (old_ts, old_ts))
+
+    os.chmod(tomb_cache, 0o555)
+    try:
+        res_online_fail = cache_gc.prune_nix_cache(
+            tomb_cache,
+            max_age_days=30.0,
+            max_bytes=0,
+            grace_seconds=600.0,
+            idle=False,
+            dry_run=False,
+            now=past_grace_now,
+        )
+        assert res_online_fail["tombstonedNarinfos"] == 0, res_online_fail
+        assert res_online_fail["evictedNarinfos"] == 0, res_online_fail
+        assert res_online_fail["survivingNarinfos"] == 1, res_online_fail
+        assert res_online_fail["removedNars"] == 0, res_online_fail
+        assert old_info.is_file()
+        assert protected_nar.is_file()
+
+        res_idle_fail = cache_gc.prune_nix_cache(
+            tomb_cache,
+            max_age_days=30.0,
+            max_bytes=0,
+            grace_seconds=600.0,
+            idle=True,
+            dry_run=False,
+            now=past_grace_now,
+        )
+        assert res_idle_fail["removedNarinfos"] == 0, res_idle_fail
+        assert res_idle_fail["survivingNarinfos"] == 1, res_idle_fail
+        assert res_idle_fail["removedNars"] == 0, res_idle_fail
+        assert old_info.is_file()
+        assert protected_nar.is_file()
+    finally:
+        os.chmod(tomb_cache, 0o755)
+
+    # 4. NAR reuse refreshes timestamps into a fresh grace window and retries if concurrently unlinked.
+    reuse_cache = mk_nix_cache("nar-reuse")
+    reused_nar = reuse_cache / "nar" / ("f" * 52 + ".nar.zst")
+    reused_nar.write_bytes(b"payload-v1")
+    ancient_ts = real_now - 7200.0
+    os.utime(reused_nar, (ancient_ts, ancient_ts))
+
+    fd, tmp_reuse = state.create_staging_temp(reuse_cache / ".staging", "nar", 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(b"payload-v1")
+    before_refresh = time.time() - 1.0
+    created = state.publish_immutable_file(tmp_reuse, reused_nar, refresh_existing=True)
+    assert created is False
+    assert not tmp_reuse.exists()
+    refreshed_st = os.lstat(reused_nar)
+    assert max(refreshed_st.st_ctime, refreshed_st.st_mtime) >= before_refresh
+
+    res_protected = cache_gc.prune_nix_cache(
+        reuse_cache,
+        max_age_days=30.0,
+        max_bytes=0,
+        grace_seconds=600.0,
+        idle=False,
+        dry_run=False,
+        now=time.time() + 10.0,
+    )
+    assert res_protected["removedNars"] == 0, res_protected
+    assert reused_nar.is_file()
+
+    # Concurrent unlink between FileExistsError and utime must retry os.link cleanly.
+    fd2, tmp_retry = state.create_staging_temp(reuse_cache / ".staging", "nar", 0o644)
+    with os.fdopen(fd2, "wb") as handle:
+        handle.write(b"payload-retried")
+    orig_utime = os.utime
+    unlinked_once = False
+
+    def racing_utime(path, times=None, **kwargs):
+        nonlocal unlinked_once
+        if Path(path) == reused_nar and not unlinked_once:
+            unlinked_once = True
+            os.unlink(path)
+        return orig_utime(path, times, **kwargs)
+
+    os.utime = racing_utime
+    try:
+        retried = state.publish_immutable_file(
+            tmp_retry, reused_nar, refresh_existing=True
+        )
+    finally:
+        os.utime = orig_utime
+    assert unlinked_once
+    assert retried is True
+    assert not tmp_retry.exists()
+    assert reused_nar.read_bytes() == b"payload-retried"
+
+    # Refuses to publish over a symlink destination.
+    symlink_dest = reuse_cache / "nar" / "bad-link.nar.zst"
+    os.symlink("/etc/passwd", symlink_dest)
+    fd3, tmp_sym = state.create_staging_temp(reuse_cache / ".staging", "nar", 0o644)
+    with os.fdopen(fd3, "wb") as handle:
+        handle.write(b"x")
+    try:
+        state.publish_immutable_file(tmp_sym, symlink_dest, refresh_existing=True)
+    except state.StateError:
+        pass
+    else:
+        raise AssertionError("Expected StateError when destination is a symlink")
+    assert not tmp_sym.exists()
+
+    # 5. O(N) shared-NAR reference-counted quota eviction.
+    quota_cache = mk_nix_cache("quota-shared-nar")
+    nar_shared = quota_cache / "nar" / ("a" * 52 + ".nar.zst")
+    nar_solo = quota_cache / "nar" / ("b" * 52 + ".nar.zst")
+    nar_shared.write_bytes(b"s" * 1000)
+    nar_solo.write_bytes(b"u" * 1000)
+
+    def write_info(idx: str, nar_name: str, mtime: float) -> Path:
+        h = idx * 32
+        p = quota_cache / f"{h}.narinfo"
+        p.write_text(
+            f"StorePath: /nix/store/{h}-pkg\nURL: nar/{nar_name}\n", encoding="utf-8"
+        )
+        os.utime(p, (mtime, mtime))
+        return p
+
+    info_1 = write_info("1", nar_shared.name, real_now - 300.0)
+    info_2 = write_info("2", nar_solo.name, real_now - 200.0)
+    info_3 = write_info("3", nar_shared.name, real_now - 100.0)
+    total_info_size = sum(p.stat().st_size for p in (info_1, info_2, info_3))
+    max_bytes = 2000 + total_info_size - 10  # low_watermark ~= 1750
+
+    res_quota = cache_gc.prune_nix_cache(
+        quota_cache,
+        max_age_days=0.0,
+        max_bytes=max_bytes,
+        grace_seconds=600.0,
+        idle=True,
+        dry_run=False,
+        now=real_now,
+    )
+    assert res_quota["evictedNarinfos"] == 2, res_quota
+    assert res_quota["survivingNarinfos"] == 1, res_quota
+    assert res_quota["removedNars"] == 1, res_quota
+    assert not info_1.exists()
+    assert not info_2.exists()
+    assert info_3.is_file()
+    assert nar_shared.is_file()
+    assert not nar_solo.exists()
+
+
+def test_dry_run_accounting_locked_dirs_and_quota_reset(work_dir: Path) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    real_now = time.time()
+    future_now = real_now + 45 * 86400.0
+    recent_mtime = future_now - 2 * 86400.0
+
+    # 1. Dry-run must not double-count expired files or falsely trigger quota reset.
+    npm_under = work_dir / "npm-under"
+    (npm_under / "_logs").mkdir(parents=True)
+    (npm_under / "_cacache").mkdir(parents=True)
+    (npm_under / "_logs" / "old.log").write_bytes(b"o" * 1000)
+    fresh_blob = npm_under / "_cacache" / "blob"
+    fresh_blob.write_bytes(b"f" * 400)
+    os.utime(fresh_blob, (recent_mtime, recent_mtime))
+
+    npm_under_dry = cache_gc.prune_npm_cache(
+        npm_under,
+        max_age_days=30.0,
+        max_bytes=800,
+        idle=True,
+        dry_run=True,
+        now=future_now,
+    )
+    assert npm_under_dry["quotaReset"] is False, npm_under_dry
+    assert npm_under_dry["reclaimedBytes"] == 1000, npm_under_dry
+
+    gradle_under = work_dir / "gradle-under"
+    (gradle_under / "daemon" / "8.10").mkdir(parents=True)
+    (gradle_under / "caches").mkdir(parents=True)
+    old_glog = gradle_under / "daemon" / "8.10" / "old.out.log"
+    old_glog.write_bytes(b"o" * 1000)
+    os.utime(old_glog, (real_now, real_now))
+    fresh_jar = gradle_under / "caches" / "ok.jar"
+    fresh_jar.write_bytes(b"f" * 400)
+    os.utime(fresh_jar, (recent_mtime, recent_mtime))
+
+    gradle_under_dry = cache_gc.prune_gradle_cache(
+        gradle_under,
+        max_age_days=30.0,
+        max_bytes=800,
+        idle=True,
+        dry_run=True,
+        now=future_now,
+    )
+    assert gradle_under_dry["quotaReset"] is False, gradle_under_dry
+    assert gradle_under_dry["reclaimedBytes"] == 1000, gradle_under_dry
+
+    pip_under = work_dir / "pip-under"
+    pip_under.mkdir(parents=True)
+    (pip_under / "old.whl").write_bytes(b"o" * 1000)
+    fresh_whl = pip_under / "new.whl"
+    fresh_whl.write_bytes(b"f" * 400)
+    os.utime(fresh_whl, (recent_mtime, recent_mtime))
+
+    pip_under_dry = cache_gc.prune_idle_age_and_quota(
+        pip_under,
+        max_age_days=30.0,
+        max_bytes=800,
+        idle=True,
+        dry_run=True,
+        now=future_now,
+    )
+    assert pip_under_dry["quotaReset"] is False, pip_under_dry
+    assert pip_under_dry["reclaimedBytes"] == 1000, pip_under_dry
+
+    # 2. When quota reset does trigger, dry-run and real reclaimedBytes match without double-counting.
+    npm_over = work_dir / "npm-over"
+    (npm_over / "_logs").mkdir(parents=True)
+    (npm_over / "_cacache").mkdir(parents=True)
+    (npm_over / "_logs" / "old.log").write_bytes(b"o" * 1000)
+    npm_big = npm_over / "_cacache" / "big"
+    npm_big.write_bytes(b"b" * 1200)
+    os.utime(npm_big, (recent_mtime, recent_mtime))
+
+    npm_over_dry = cache_gc.prune_npm_cache(
+        npm_over,
+        max_age_days=30.0,
+        max_bytes=800,
+        idle=True,
+        dry_run=True,
+        now=future_now,
+    )
+    npm_over_real = cache_gc.prune_npm_cache(
+        npm_over,
+        max_age_days=30.0,
+        max_bytes=800,
+        idle=True,
+        dry_run=False,
+        now=future_now,
+    )
+    assert npm_over_dry["quotaReset"] is True, npm_over_dry
+    assert npm_over_dry["reclaimedBytes"] == 2200, npm_over_dry
+    assert npm_over_real["quotaReset"] is True, npm_over_real
+    assert npm_over_real["reclaimedBytes"] == 2200, npm_over_real
+
+    gradle_over = work_dir / "gradle-over"
+    (gradle_over / "daemon" / "8.10").mkdir(parents=True)
+    (gradle_over / "caches").mkdir(parents=True)
+    glog_over = gradle_over / "daemon" / "8.10" / "old.out.log"
+    glog_over.write_bytes(b"o" * 1000)
+    os.utime(glog_over, (real_now, real_now))
+    gjar_over = gradle_over / "caches" / "big.jar"
+    gjar_over.write_bytes(b"b" * 1200)
+    os.utime(gjar_over, (recent_mtime, recent_mtime))
+    (gradle_over / "gradle.properties").write_text("user=1\n", encoding="utf-8")
+
+    gradle_over_dry = cache_gc.prune_gradle_cache(
+        gradle_over,
+        max_age_days=30.0,
+        max_bytes=800,
+        idle=True,
+        dry_run=True,
+        now=future_now,
+    )
+    gradle_over_real = cache_gc.prune_gradle_cache(
+        gradle_over,
+        max_age_days=30.0,
+        max_bytes=800,
+        idle=True,
+        dry_run=False,
+        now=future_now,
+    )
+    assert gradle_over_dry["quotaReset"] is True, gradle_over_dry
+    assert gradle_over_dry["reclaimedBytes"] == 2200, gradle_over_dry
+    assert gradle_over_real["quotaReset"] is True, gradle_over_real
+    assert gradle_over_real["reclaimedBytes"] == 2200, gradle_over_real
+    assert (gradle_over / "gradle.properties").is_file()
+
+    pip_over = work_dir / "pip-over"
+    pip_over.mkdir(parents=True)
+    (pip_over / "old.whl").write_bytes(b"o" * 1000)
+    pip_big = pip_over / "big.whl"
+    pip_big.write_bytes(b"b" * 1200)
+    os.utime(pip_big, (recent_mtime, recent_mtime))
+
+    pip_over_dry = cache_gc.prune_idle_age_and_quota(
+        pip_over,
+        max_age_days=30.0,
+        max_bytes=800,
+        idle=True,
+        dry_run=True,
+        now=future_now,
+    )
+    pip_over_real = cache_gc.prune_idle_age_and_quota(
+        pip_over,
+        max_age_days=30.0,
+        max_bytes=800,
+        idle=True,
+        dry_run=False,
+        now=future_now,
+    )
+    assert pip_over_dry["quotaReset"] is True, pip_over_dry
+    assert pip_over_dry["reclaimedBytes"] == 2200, pip_over_dry
+    assert pip_over_real["quotaReset"] is True, pip_over_real
+    assert pip_over_real["reclaimedBytes"] == 2200, pip_over_real
+
+    # 3. Locked 0000 subdirs are untouched in dry-run and unlocked+reclaimed when not dry-run.
+    locked_pip = work_dir / "locked-pip"
+    locked_sub = locked_pip / "mode-0000"
+    locked_sub.mkdir(parents=True)
+    (locked_sub / "expired.whl").write_bytes(b"z" * 512)
+    os.chmod(locked_sub, 0o000)
+    try:
+        cache_gc.prune_idle_age_and_quota(
+            locked_pip,
+            max_age_days=30.0,
+            max_bytes=0,
+            idle=True,
+            dry_run=True,
+            now=future_now,
+        )
+        assert stat.S_IMODE(os.lstat(locked_sub).st_mode) == 0
+
+        res_unlock = cache_gc.prune_idle_age_and_quota(
+            locked_pip,
+            max_age_days=30.0,
+            max_bytes=0,
+            idle=True,
+            dry_run=False,
+            now=future_now,
+        )
+        assert res_unlock["reclaimedBytes"] == 512, res_unlock
+        assert not locked_sub.exists()
+    finally:
+        if locked_sub.exists():
+            os.chmod(locked_sub, 0o700)
+
+    # Locked 0000 subdirs in cargo and gradle are also left untouched in dry-run and reclaimed in real run.
+    locked_cargo = work_dir / "locked-cargo"
+    locked_crate = locked_cargo / "registry" / "src" / "index-1" / "locked-0.1.0"
+    locked_crate.mkdir(parents=True)
+    (locked_crate / ".cargo-ok").write_text("", encoding="utf-8")
+    (locked_crate / "lib.rs").write_bytes(b"c" * 512)
+    os.utime(locked_crate / ".cargo-ok", (real_now, real_now))
+    os.chmod(locked_crate, 0o000)
+
+    locked_gradle = work_dir / "locked-gradle"
+    locked_gcache = locked_gradle / "caches" / "locked-sub"
+    locked_gcache.mkdir(parents=True)
+    (locked_gcache / "artifact.jar").write_bytes(b"g" * 2048)
+    os.chmod(locked_gcache, 0o000)
+    try:
+        cache_gc.prune_cargo_cache(
+            locked_cargo,
+            max_age_days=30.0,
+            max_bytes=0,
+            idle=True,
+            dry_run=True,
+            now=future_now,
+        )
+        cache_gc.prune_gradle_cache(
+            locked_gradle,
+            max_age_days=30.0,
+            max_bytes=1024,
+            idle=True,
+            dry_run=True,
+            now=future_now,
+        )
+        assert stat.S_IMODE(os.lstat(locked_crate).st_mode) == 0
+        assert stat.S_IMODE(os.lstat(locked_gcache).st_mode) == 0
+
+        cargo_unlock = cache_gc.prune_cargo_cache(
+            locked_cargo,
+            max_age_days=30.0,
+            max_bytes=0,
+            idle=True,
+            dry_run=False,
+            now=future_now,
+        )
+        gradle_unlock = cache_gc.prune_gradle_cache(
+            locked_gradle,
+            max_age_days=30.0,
+            max_bytes=1024,
+            idle=True,
+            dry_run=False,
+            now=future_now,
+        )
+        assert cargo_unlock["removedUnpackedTrees"] == 1, cargo_unlock
+        assert not locked_crate.exists()
+        assert gradle_unlock["quotaReset"] is True, gradle_unlock
+        assert not locked_gcache.exists()
+    finally:
+        for path in (locked_crate, locked_gcache):
+            if path.exists():
+                os.chmod(path, 0o700)
+
+    # Dry-run on an uninitialized Nix pool must not create .staging.
+    nix_no_staging = work_dir / "nix-no-staging"
+    nix_no_staging.mkdir()
+    cache_gc.prune_nix_cache(
+        nix_no_staging,
+        max_age_days=30.0,
+        max_bytes=0,
+        grace_seconds=600.0,
+        idle=False,
+        dry_run=True,
+        now=future_now,
+    )
+    assert not (nix_no_staging / ".staging").exists()
+
+    # 4. Failed reset cleanup reports quotaReset=False.
+    fail_pool = work_dir / "fail-reset"
+    fail_pool.mkdir()
+    stuck_file = fail_pool / "stuck.bin"
+    stuck_file.write_bytes(b"s" * 2048)
+    orig_unlink = os.unlink
+
+    def failing_unlink(path, *args, **kwargs):
+        if Path(path) == stuck_file:
+            raise PermissionError("simulated undeletable entry")
+        return orig_unlink(path, *args, **kwargs)
+
+    os.unlink = failing_unlink
+    try:
+        fail_res = cache_gc.prune_idle_quota_reset(
+            fail_pool, max_bytes=1024, idle=True, dry_run=False
+        )
+    finally:
+        os.unlink = orig_unlink
+    assert fail_res["quotaReset"] is False, fail_res
+    assert stuck_file.is_file()
+
+
+def test_cache_layout_schema_validation(work_dir: Path) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    def write_layout(name: str, payload: dict) -> Path:
+        p = work_dir / f"{name}.json"
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return p
+
+    base_mount = {
+        "id": "sample",
+        "target": "/home/vscode/.cache/sample",
+        "env": "SAMPLE_CACHE_DIR",
+        "mode": "0700",
+        "prune": {
+            "strategy": "idle-age-and-quota",
+            "maxBytes": 1024,
+            "maxAgeDays": 0.5,
+        },
+    }
+    valid_path = write_layout(
+        "valid",
+        {
+            "mounts": [
+                base_mount,
+                {
+                    "id": "manual-pool",
+                    "target": "/var/cache/manual-pool",
+                    "env": None,
+                    "mode": "0755",
+                    "prune": {"strategy": "manual", "maxBytes": None},
+                },
+            ]
+        },
+    )
+    assert len(cache_gc.load_cache_layout(valid_path)) == 2
+
+    invalid_cases: list[tuple[str, list[dict]]] = [
+        ("outside-prefix", [{**base_mount, "target": "/tmp/sample"}]),
+        ("bare-home-prefix", [{**base_mount, "target": "/home/vscode"}]),
+        ("trailing-slash", [{**base_mount, "target": "/home/vscode/.cache/sample/"}]),
+        ("double-slash", [{**base_mount, "target": "/home/vscode//.cache/sample"}]),
+        ("dot-segment", [{**base_mount, "target": "/home/vscode/./sample"}]),
+        ("dotdot-segment", [{**base_mount, "target": "/home/vscode/.cache/../sample"}]),
+        (
+            "duplicate-target",
+            [base_mount, {**base_mount, "id": "sample-2"}],
+        ),
+        ("mode-missing-zero", [{**base_mount, "mode": "700"}]),
+        ("mode-non-octal", [{**base_mount, "mode": "0800"}]),
+        ("mode-int", [{**base_mount, "mode": 700}]),
+        ("mode-missing", [{k: v for k, v in base_mount.items() if k != "mode"}]),
+        ("env-empty", [{**base_mount, "env": ""}]),
+        ("env-lowercase", [{**base_mount, "env": "sample_dir"}]),
+        ("env-digit-prefix", [{**base_mount, "env": "1SAMPLE"}]),
+        ("env-hyphen", [{**base_mount, "env": "SAMPLE-DIR"}]),
+        ("env-bool", [{**base_mount, "env": True}]),
+        (
+            "maxbytes-bool",
+            [{**base_mount, "prune": {**base_mount["prune"], "maxBytes": True}}],
+        ),
+        (
+            "maxbytes-zero",
+            [{**base_mount, "prune": {**base_mount["prune"], "maxBytes": 0}}],
+        ),
+        (
+            "maxbytes-float",
+            [{**base_mount, "prune": {**base_mount["prune"], "maxBytes": 12.5}}],
+        ),
+        (
+            "maxage-bool",
+            [{**base_mount, "prune": {**base_mount["prune"], "maxAgeDays": False}}],
+        ),
+        (
+            "maxage-negative",
+            [{**base_mount, "prune": {**base_mount["prune"], "maxAgeDays": -5}}],
+        ),
+    ]
+    for case_name, mounts_payload in invalid_cases:
+        bad_path = write_layout(f"bad-{case_name}", {"mounts": mounts_payload})
+        try:
+            cache_gc.load_cache_layout(bad_path)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for layout case {case_name!r}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -600,6 +1341,10 @@ def main(argv: list[str] | None = None) -> int:
             sample_store_path=args.sample_store_path,
         )
         test_prune_caches_and_symlink_safety(work_dir / "gc")
+        test_internal_symlinks_and_archive_mtime(work_dir / "symlinks-mtime")
+        test_nix_gc_safety_nar_reuse_and_quota(work_dir / "nix-gc")
+        test_dry_run_accounting_locked_dirs_and_quota_reset(work_dir / "dry-run-quota")
+        test_cache_layout_schema_validation(work_dir / "schema")
     print("CHECK_RUNTIME_CACHE_OK")
     return 0
 
