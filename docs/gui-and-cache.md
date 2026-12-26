@@ -130,6 +130,14 @@ nix run .#nix-cache -- print --ci
 nix run .#nix-cache -- install
 ```
 
+To pull private-tier cache artifacts on the host through `172.17.0.1:37515`, configure `netrc-file` on the host Nix daemon (`0600 root:root`, never mounted into containers) using a GitHub **Personal access token (classic)** (`ghp_...`) generated under **Settings → Developer settings → Personal access tokens → Tokens (classic)** with **only** the `read:packages` scope selected (`write:packages` and `repo` unselected; fine-grained PATs are not supported by GHCR):
+
+```text
+machine 172.17.0.1
+login hellodword
+password ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
 ---
 
 ## OCI Layers and Digest Preservation

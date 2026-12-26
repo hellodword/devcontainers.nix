@@ -151,36 +151,77 @@ def wait_for_foot(read_tree, read_log, timeout: int = 60) -> str:
 
 
 def kill_existing_terminals(page) -> None:
-    from vscode_cdp import wait_for
-
-    def term_count() -> int:
-        return page.get_by_role("textbox", name=re.compile(r"^Terminal \d+\b")).count()
-
-    if page.locator(".xterm-helper-textarea").count() == 0 and term_count() == 0:
-        return
-    page.keyboard.press("Escape")
-    time.sleep(0.3)
-    page.keyboard.press("F1")
-    palette = page.locator(".quick-input-widget input.input")
-    palette.wait_for(timeout=15000)
-    palette.fill(">Terminal: Kill All Terminals")
-    row = page.locator(
-        ".quick-input-list .monaco-list-row", has_text="Terminal: Kill All Terminals"
-    ).first
-    row.click(timeout=15000)
-    for _ in range(15):
-        if term_count() == 0:
-            return
-        kill_btn = page.get_by_role("button", name="Kill Terminal")
-        if kill_btn.count() > 0 and kill_btn.first.is_visible():
-            with suppress(Exception):
-                kill_btn.first.click(timeout=2000)
-        time.sleep(0.5)
-    wait_for(
-        lambda: term_count() == 0,
-        "closing lifecycle task terminals",
-        timeout=20,
+    from playwright.sync_api import (
+        Error as PlaywrightError,
+        TimeoutError as PlaywrightTimeoutError,
     )
+
+    term_regex = re.compile(r"^Terminal \d+\b")
+    workbench = page.locator(".monaco-workbench")
+    palette = page.locator(".quick-input-widget input.input")
+    command_row = page.locator(
+        ".quick-input-list .monaco-list-row",
+        has_text="Terminal: Kill All Terminals",
+    ).first
+
+    def visible_term_count() -> int:
+        boxes = page.get_by_role("textbox", name=term_regex)
+        visible = 0
+        for idx in range(boxes.count()):
+            with suppress(PlaywrightError):
+                if boxes.nth(idx).is_visible():
+                    visible += 1
+        if visible > 0:
+            return visible
+        areas = page.locator(".xterm-helper-textarea")
+        for idx in range(areas.count()):
+            with suppress(PlaywrightError):
+                if areas.nth(idx).is_visible():
+                    visible += 1
+        return visible
+
+    if visible_term_count() == 0:
+        return
+
+    deadline = time.monotonic() + 45.0
+    while time.monotonic() < deadline:
+        if visible_term_count() == 0:
+            break
+        try:
+            if not palette.is_visible():
+                workbench.click(position={"x": 8, "y": 8}, timeout=3000)
+                page.keyboard.press("F1")
+                palette.wait_for(state="visible", timeout=3000)
+            palette.fill(">", timeout=2000)
+            palette.fill(">Terminal: Kill All Terminals", timeout=3000)
+            command_row.wait_for(state="visible", timeout=3000)
+            command_row.click(timeout=3000, no_wait_after=True)
+            for _ in range(10):
+                if visible_term_count() == 0:
+                    return
+                kill_btn = page.get_by_role("button", name="Kill Terminal")
+                if kill_btn.count() > 0 and kill_btn.first.is_visible():
+                    with suppress(PlaywrightError):
+                        kill_btn.first.click(timeout=1500)
+                time.sleep(0.4)
+        except PlaywrightError as exc:
+            if not isinstance(exc, PlaywrightTimeoutError) and not any(
+                msg in str(exc)
+                for msg in (
+                    "Execution context was destroyed",
+                    "Element is not attached to the DOM",
+                )
+            ):
+                raise
+            with suppress(PlaywrightError):
+                page.keyboard.press("Escape")
+            time.sleep(0.3)
+
+    with suppress(PlaywrightError):
+        if palette.is_visible():
+            page.keyboard.press("Escape")
+    if visible_term_count() > 0:
+        raise AssertionError("Timed out closing lifecycle task terminals")
 
 
 def execute_in_integrated_terminal(
@@ -192,7 +233,7 @@ def execute_in_integrated_terminal(
     *,
     timeout: int = 120,
 ) -> dict:
-    from playwright.sync_api import expect
+    from playwright.sync_api import Error as PlaywrightError, expect
 
     def failure(message: str) -> AssertionError:
         if error_file.exists():
@@ -206,9 +247,25 @@ def execute_in_integrated_terminal(
 
     for path in (started_file, error_file, report_file):
         path.unlink(missing_ok=True)
-    page.keyboard.press("Control+Shift+Backquote")
+    workbench = page.locator(".monaco-workbench")
     term_regex = re.compile(r"^Terminal \d+\b")
-    page.get_by_role("textbox", name=term_regex).last.wait_for(timeout=60000)
+    open_deadline = time.monotonic() + 60.0
+    while True:
+        with suppress(PlaywrightError):
+            if page.get_by_role("textbox", name=term_regex).last.is_visible():
+                break
+        if time.monotonic() >= open_deadline:
+            raise failure("Integrated terminal did not become visible within 60s")
+        with suppress(PlaywrightError):
+            workbench.click(position={"x": 8, "y": 8}, timeout=3000)
+            page.keyboard.press("Control+Shift+Backquote")
+            page.get_by_role("textbox", name=term_regex).last.wait_for(
+                state="visible",
+                timeout=8000,
+            )
+            break
+        time.sleep(0.5)
+
     deadline = time.monotonic() + timeout
     next_send = 0.0
     while True:
@@ -237,11 +294,16 @@ def execute_in_integrated_terminal(
         if time.monotonic() >= deadline:
             break
         if not started_file.exists() and time.monotonic() >= next_send:
-            box = page.get_by_role("textbox", name=term_regex).last
-            box.focus()
-            expect(box).to_be_focused(timeout=15000)
-            page.keyboard.type(f"\n{command}\n", delay=15)
-            next_send = time.monotonic() + 5.0
+            with suppress(PlaywrightError):
+                box = page.get_by_role("textbox", name=term_regex).last
+                box.click(timeout=3000)
+                box.focus(timeout=3000)
+                expect(box).to_be_focused(timeout=5000)
+                page.keyboard.type(f"\n{command}\n", delay=15)
+                next_send = time.monotonic() + 5.0
+                time.sleep(0.5)
+                continue
+            next_send = time.monotonic() + 1.0
         time.sleep(0.5)
     if not started_file.exists():
         raise failure(f"Terminal verification did not start within {timeout}s")
