@@ -151,10 +151,8 @@ def wait_for_foot(read_tree, read_log, timeout: int = 60) -> str:
 
 
 def kill_existing_terminals(page) -> None:
-    from playwright.sync_api import (
-        Error as PlaywrightError,
-        TimeoutError as PlaywrightTimeoutError,
-    )
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
     term_regex = re.compile(r"^Terminal \d+\b")
     workbench = page.locator(".monaco-workbench")
@@ -233,7 +231,8 @@ def execute_in_integrated_terminal(
     *,
     timeout: int = 120,
 ) -> dict:
-    from playwright.sync_api import Error as PlaywrightError, expect
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import expect
 
     def failure(message: str) -> AssertionError:
         if error_file.exists():
