@@ -64,7 +64,6 @@ let
     check_extension_projection(pathlib.Path.home())
   '';
   hostModules = import ./host-modules.nix;
-  ncpsPubKey = "devcontainer-local-1:R5qKwREJQgkNP38RhFlfDYev7KYt/Aak+pGyyGolQwQ=";
 in
 core.lib.testing.mkTest pkgs (_: {
   name = "devcontainers-containers-workflow";
@@ -105,6 +104,16 @@ core.lib.testing.mkTest pkgs (_: {
 
       services.ncps = {
         enable = true;
+        # Generate the VM's upload key at service startup, outside the Nix store.
+        package = pkgs.writeShellScriptBin "ncps" ''
+          set -eu
+          ncps=${pkgs.ncps}/bin/ncps
+          if [[ $1 == migrate ]]; then exec "$ncps" "$@"; fi
+          export NIX_CONFIG="extra-experimental-features = nix-command"
+          ${pkgs.nix}/bin/nix key generate-secret --key-name devcontainer-local-1 > /run/ncps/upload.key
+          ${pkgs.nix}/bin/nix key convert-secret-to-public < /run/ncps/upload.key > /run/ncps/upload.pub
+          exec "$ncps" "$@" --cache-require-trusted-signature --cache-trusted-upload-key "$(< /run/ncps/upload.pub)"
+        '';
         server.addr = "172.17.0.1:37517";
         analytics.reporting.enable = false;
         cache = {
@@ -113,8 +122,6 @@ core.lib.testing.mkTest pkgs (_: {
           lru.schedule = "15 * * * *";
           signNarinfo = false;
           allowPutVerb = true;
-          requireTrustedSignature = true;
-          trustedUploadKeys = [ ncpsPubKey ];
           # ncps 0.10.1 requires at least one upstream URL at startup; closed loopback port 9 fails fast offline.
           upstream.urls = [ "http://127.0.0.1:9" ];
           upstream.publicKeys = [ ];
@@ -124,10 +131,7 @@ core.lib.testing.mkTest pkgs (_: {
       systemd.services.ncps = {
         after = [ "docker.service" ];
         requires = [ "docker.service" ];
-        wantedBy = [
-          "docker.service"
-          "multi-user.target"
-        ];
+        wantedBy = [ "docker.service" ];
       };
 
       networking.firewall = {
@@ -142,13 +146,10 @@ core.lib.testing.mkTest pkgs (_: {
         ];
       };
 
-      environment.systemPackages = [
-        pkgs.python3
-      ];
+      environment.systemPackages = [ pkgs.python3 ];
     };
 
   testScript = ''
-    import base64
     import hashlib
     import json
     import runpy
@@ -162,44 +163,7 @@ core.lib.testing.mkTest pkgs (_: {
     CONCURRENT_LIFECYCLE_PY = ${builtins.toJSON "${concurrentLifecyclePy}"}
     EXPECTED_REVISION = ${builtins.toJSON expectedRevision}
     EXPECTED_PATHS = json.loads(${builtins.toJSON expectedStorePaths})
-    NCPS_PUBKEY = ${builtins.toJSON ncpsPubKey}
     IMAGE_REF = "ghcr.io/hellodword/devcontainers-dev:latest"
-
-    def _derive_ncps_secret_key() -> str:
-        p = 2**255 - 19
-        d = (-121665 * pow(121666, -1, p)) % p
-        bx = 15112221349535400772501151409588531511454012693041857206046113283949847762202
-        by = 46316835694926478169428394003475163141307993866256225615783033603165251855960
-
-        def add(p1, p2):
-            x1, y1, z1, t1 = p1
-            x2, y2, z2, t2 = p2
-            a = ((y1 - x1) * (y2 - x2)) % p
-            b = ((y1 + x1) * (y2 + x2)) % p
-            c = (2 * d * t1 * t2) % p
-            dd = (2 * z1 * z2) % p
-            e, f, g, h = (b - a) % p, (dd - c) % p, (dd + c) % p, (b + a) % p
-            return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
-
-        seed = hashlib.sha256(b"devcontainer-ncps-vm-fixture-v1").digest()
-        scalar = int.from_bytes(hashlib.sha512(seed).digest()[:32], "little")
-        scalar = (scalar & ((1 << 254) - 8)) | (1 << 254)
-        res = (0, 1, 1, 0)
-        cur = (bx, by, 1, (bx * by) % p)
-        while scalar > 0:
-            if scalar & 1:
-                res = add(res, cur)
-            cur = add(cur, cur)
-            scalar >>= 1
-        inv_z = pow(res[2], -1, p)
-        px = (res[0] * inv_z) % p
-        py = (res[1] * inv_z) % p
-        pub = bytearray(py.to_bytes(32, "little"))
-        if px & 1:
-            pub[31] |= 0x80
-        key_name, expected_pub_b64 = NCPS_PUBKEY.split(":", 1)
-        assert base64.b64encode(bytes(pub)).decode("ascii") == expected_pub_b64
-        return f"{key_name}:{base64.b64encode(seed + bytes(pub)).decode('ascii')}"
 
     def q(val: str) -> str:
         return shlex.quote(str(val))
@@ -219,6 +183,7 @@ core.lib.testing.mkTest pkgs (_: {
       machine.wait_for_unit("docker.service")
       machine.wait_for_unit("ncps.service")
       machine.wait_until_succeeds("curl -fsS http://172.17.0.1:37517/nix-cache-info >/dev/null", timeout=30)
+      NCPS_PUBKEY = machine.succeed("cat /run/ncps/upload.pub").strip()
       machine.wait_until_succeeds(as_desktop("docker info >/dev/null"), timeout=60)
       machine.succeed(
           "install -d -m 1777 /var/lib/docker/.load-tmp /var/tmp/devcontainer-load && "
@@ -848,7 +813,6 @@ core.lib.testing.mkTest pkgs (_: {
               "done"
           )
 
-          ncps_secret_key = _derive_ncps_secret_key()
           cache_label = f"devcontainers.shared-cache={uuid.uuid4().hex}"
           cache_run = f"docker run --rm --label {cache_label}"
           ncps_env = (
@@ -860,9 +824,7 @@ core.lib.testing.mkTest pkgs (_: {
           machine.succeed(
               "rm -rf /tmp/ncps-upload.key /tmp/shared-gomod /tmp/host-sentinel && "
               "mkdir -p /tmp/shared-gomod/example.com/v1 /tmp/host-sentinel && "
-              f"printf '%s\\n' {q(ncps_secret_key)} > /tmp/ncps-upload.key && "
-              "chown 1000:1000 /tmp/ncps-upload.key && "
-              "chmod 0400 /tmp/ncps-upload.key && "
+              "install -o 1000 -g 1000 -m 0400 /run/ncps/upload.key /tmp/ncps-upload.key && "
               "printf 'HOST_SECRET_INTACT\\n' > /tmp/host-sentinel/token && "
               "chmod 0600 /tmp/host-sentinel/token && "
               "dd if=/dev/zero of=/tmp/shared-gomod/example.com/v1/blob bs=1024 count=8 status=none && "

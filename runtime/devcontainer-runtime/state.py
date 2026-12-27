@@ -2,177 +2,58 @@
 
 import base64
 import fcntl
-import hashlib
+import http.client
 import os
 import re
 import secrets
-import socket
 import stat
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 DEFAULT_UPLOAD_KEY_PATH = Path("/run/devcontainer-nix-upload.key")
 LOCAL_CACHE_PROBE_TIMEOUT = 0.1
-NIX32_ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz"
-PUBLIC_KEY_RE = re.compile(r"^[^ :\s]+:[A-Za-z0-9+/]{43}=$")
-SECRET_KEY_RE = re.compile(r"^([^ :\s]+):([A-Za-z0-9+/]{86}==)$")
-
-_ED25519_P = 2**255 - 19
-_ED25519_L = 2**252 + 27742317777372353535851937790883648493
-_ED25519_D = (-121665 * pow(121666, -1, _ED25519_P)) % _ED25519_P
-_ED25519_BX = (
-    15112221349535400772501151409588531511454012693041857206046113283949847762202
-)
-_ED25519_BY = (
-    46316835694926478169428394003475163141307993866256225615783033603165251855960
-)
-_ED25519_B = (
-    _ED25519_BX,
-    _ED25519_BY,
-    1,
-    (_ED25519_BX * _ED25519_BY) % _ED25519_P,
-)
 
 
 class StateError(Exception):
     pass
 
 
-def _ed25519_point_add(
-    p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
-) -> tuple[int, int, int, int]:
-    x1, y1, z1, t1 = p1
-    x2, y2, z2, t2 = p2
-    a = ((y1 - x1) * (y2 - x2)) % _ED25519_P
-    b = ((y1 + x1) * (y2 + x2)) % _ED25519_P
-    c = (2 * _ED25519_D * t1 * t2) % _ED25519_P
-    d = (2 * z1 * z2) % _ED25519_P
-    e = (b - a) % _ED25519_P
-    f = (d - c) % _ED25519_P
-    g = (d + c) % _ED25519_P
-    h = (b + a) % _ED25519_P
-    return (
-        (e * f) % _ED25519_P,
-        (g * h) % _ED25519_P,
-        (f * g) % _ED25519_P,
-        (e * h) % _ED25519_P,
-    )
-
-
-def _ed25519_scalar_mult(
-    scalar: int, point: tuple[int, int, int, int]
-) -> tuple[int, int, int, int]:
-    result = (0, 1, 1, 0)
-    addend = point
-    k = scalar
-    while k > 0:
-        if k & 1:
-            result = _ed25519_point_add(result, addend)
-        addend = _ed25519_point_add(addend, addend)
-        k >>= 1
-    return result
-
-
-def _ed25519_encode_point(point: tuple[int, int, int, int]) -> bytes:
-    x, y, z, _ = point
-    inv_z = pow(z, -1, _ED25519_P)
-    px = (x * inv_z) % _ED25519_P
-    py = (y * inv_z) % _ED25519_P
-    encoded = bytearray(py.to_bytes(32, "little"))
-    if px & 1:
-        encoded[31] |= 0x80
-    return bytes(encoded)
-
-
-def ed25519_public_key(seed: bytes) -> bytes:
-    if len(seed) != 32:
-        raise StateError(f"expected 32-byte Ed25519 seed, got {len(seed)} bytes")
-    digest = hashlib.sha512(seed).digest()
-    scalar = int.from_bytes(digest[:32], "little")
-    scalar &= (1 << 254) - 8
-    scalar |= 1 << 254
-    return _ed25519_encode_point(_ed25519_scalar_mult(scalar, _ED25519_B))
-
-
-def ed25519_sign(seed: bytes, pub: bytes, message: bytes) -> bytes:
-    if len(seed) != 32 or len(pub) != 32:
-        raise StateError("Ed25519 signing requires 32-byte seed and 32-byte public key")
-    digest = hashlib.sha512(seed).digest()
-    scalar = int.from_bytes(digest[:32], "little")
-    scalar &= (1 << 254) - 8
-    scalar |= 1 << 254
-    prefix = digest[32:]
-    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED25519_L
-    r_encoded = _ed25519_encode_point(_ed25519_scalar_mult(r, _ED25519_B))
-    k = (
-        int.from_bytes(hashlib.sha512(r_encoded + pub + message).digest(), "little")
-        % _ED25519_L
-    )
-    s = (r + k * scalar) % _ED25519_L
-    return r_encoded + s.to_bytes(32, "little")
+def _key_name(text: str, size: int) -> str:
+    name, _, encoded = text.strip().partition(":")
+    if not name or re.search(r"\s", name):
+        raise StateError("invalid Nix key name")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError as exc:
+        raise StateError("invalid Nix key base64") from exc
+    if len(raw) != size or base64.b64encode(raw).decode("ascii") != encoded:
+        raise StateError(f"invalid {size}-byte Nix key")
+    return name
 
 
 def parse_nix_public_key(text: str) -> str:
-    stripped = text.strip()
-    if PUBLIC_KEY_RE.fullmatch(stripped) is None:
-        raise StateError(f"invalid Nix public key: {text!r}")
-    _, b64_part = stripped.split(":", 1)
-    try:
-        raw = base64.b64decode(b64_part, validate=True)
-    except ValueError as exc:
-        raise StateError(f"invalid Nix public key base64: {text!r}") from exc
-    if len(raw) != 32 or base64.b64encode(raw).decode("ascii") != b64_part:
-        raise StateError(f"invalid 32-byte Nix public key: {text!r}")
-    return stripped
+    _key_name(text, 32)
+    return text.strip()
 
 
-def parse_nix_secret_key(text: str) -> tuple[str, bytes, bytes]:
-    stripped = text.strip()
-    match = SECRET_KEY_RE.fullmatch(stripped)
-    if match is None:
-        raise StateError("invalid Nix Ed25519 secret key format")
-    key_name, b64_part = match.group(1), match.group(2)
-    try:
-        raw = base64.b64decode(b64_part, validate=True)
-    except ValueError as exc:
-        raise StateError("invalid Nix Ed25519 secret key base64") from exc
-    if len(raw) != 64 or base64.b64encode(raw).decode("ascii") != b64_part:
-        raise StateError("invalid 64-byte Nix Ed25519 secret key")
-    seed, pub = raw[:32], raw[32:]
-    if ed25519_public_key(seed) != pub:
-        raise StateError("Nix Ed25519 secret key public half does not match seed")
-    return key_name, seed, pub
-
-
-def load_nix_secret_key_file(key_path: Path) -> tuple[str, bytes, bytes] | None:
-    if not _is_plain_file(key_path) or not os.access(key_path, os.R_OK):
-        return None
-    flags = os.O_RDONLY | os.O_CLOEXEC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(key_path, flags)
-    except OSError:
+def load_nix_secret_key_file(key_path: Path) -> str | None:
+    """Return the signing key name if the mounted file holds a Nix secret key."""
+    if not _is_plain_file(key_path):
         return None
     try:
+        fd = os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return None
             raw = handle.read(4097)
-    except OSError:
-        if fd >= 0:
-            os.close(fd)
+        if len(raw) <= 4096:
+            return _key_name(raw.decode("ascii"), 64)
+    except (OSError, UnicodeDecodeError, StateError):
         return None
-    if not raw or len(raw) > 4096:
-        return None
-    try:
-        return parse_nix_secret_key(raw.decode("ascii"))
-    except (UnicodeDecodeError, StateError):
-        return None
+    return None
 
 
 def valid_machine_id(value: str) -> bool:
@@ -194,29 +75,6 @@ def mount_points() -> set[Path]:
 
 def on_mount(path: Path, mounts: set[Path]) -> bool:
     return any(path == mount or mount in path.parents for mount in mounts)
-
-
-def to_nix32_sha256(raw: bytes) -> str:
-    if len(raw) != 32:
-        raise StateError(f"expected 32-byte SHA-256 digest, got {len(raw)} bytes")
-    chars: list[str] = []
-    for idx in range(51, -1, -1):
-        bit = idx * 5
-        byte_idx, bit_offset = bit // 8, bit % 8
-        val = (raw[byte_idx] >> bit_offset) | (
-            0 if byte_idx >= 31 else (raw[byte_idx + 1] << (8 - bit_offset))
-        )
-        chars.append(NIX32_ALPHABET[val & 0x1F])
-    return "".join(chars)
-
-
-def normalize_sri_or_nix32_sha256(nar_hash: str) -> str:
-    if nar_hash.startswith("sha256:") and len(nar_hash) == 59:
-        return nar_hash
-    if nar_hash.startswith("sha256-"):
-        raw = base64.b64decode(nar_hash.removeprefix("sha256-"))
-        return "sha256:" + to_nix32_sha256(raw)
-    raise StateError(f"unsupported SHA-256 hash representation: {nar_hash!r}")
 
 
 def read_machine_id(path: Path) -> str | None:
@@ -489,14 +347,6 @@ def parse_cache_endpoint(
     return host, port, formatted
 
 
-def _is_plain_dir(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISDIR(st.st_mode)
-
-
 def _is_plain_file(path: Path) -> bool:
     try:
         st = os.lstat(path)
@@ -533,46 +383,17 @@ def has_non_loopback_interface(
 
 
 def probe_nix_http_cache(host: str, port: int, formatted: str, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
     try:
-        with socket.create_connection((host, port), timeout=timeout) as conn:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            conn.settimeout(remaining)
-            request = (
-                f"GET /nix-cache-info HTTP/1.1\r\n"
-                f"Host: {formatted}\r\n"
-                f"Connection: close\r\n\r\n"
-            ).encode("ascii")
-            conn.sendall(request)
-            chunks: list[bytes] = []
-            total = 0
-            while total < 4096:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                conn.settimeout(remaining)
-                block = conn.recv(4096 - total)
-                if not block:
-                    break
-                chunks.append(block)
-                total += len(block)
-    except OSError:
+        with closing(http.client.HTTPConnection(host, port, timeout=timeout)) as conn:
+            headers = {"Host": formatted, "Connection": "close"}
+            conn.request("GET", "/nix-cache-info", headers=headers)
+            with conn.getresponse() as response:
+                return response.status == 200 and any(
+                    line.strip() == b"StoreDir: /nix/store"
+                    for line in response.read(4096).splitlines()
+                )
+    except (OSError, http.client.HTTPException):
         return False
-
-    raw = b"".join(chunks).decode("utf-8", errors="replace")
-    if "\r\n\r\n" in raw:
-        head, body = raw.split("\r\n\r\n", 1)
-    elif "\n\n" in raw:
-        head, body = raw.split("\n\n", 1)
-    else:
-        return False
-
-    status_line = head.splitlines()[0] if head.splitlines() else ""
-    if not re.match(r"^HTTP/1\.[01]\s+200\b", status_line):
-        return False
-    return any(line.strip() == "StoreDir: /nix/store" for line in body.splitlines())
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -627,40 +448,19 @@ def refresh_local_cache(
             )
         shared_pubkey = parse_nix_public_key(raw_pubkey)
 
-    host_store_reachable = False
-    shared_cache_reachable = False
-    if host_store_target is not None and shared_cache_target is not None:
+    def reachable(target: tuple[str, int, str] | None) -> bool:
+        return target is not None and probe_nix_http_cache(
+            *target, LOCAL_CACHE_PROBE_TIMEOUT
+        )
+
+    if host_store_target and shared_cache_target:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_host = pool.submit(
-                probe_nix_http_cache,
-                host_store_target[0],
-                host_store_target[1],
-                host_store_target[2],
-                LOCAL_CACHE_PROBE_TIMEOUT,
+            host_store_reachable, shared_cache_reachable = pool.map(
+                reachable, (host_store_target, shared_cache_target)
             )
-            fut_shared = pool.submit(
-                probe_nix_http_cache,
-                shared_cache_target[0],
-                shared_cache_target[1],
-                shared_cache_target[2],
-                LOCAL_CACHE_PROBE_TIMEOUT,
-            )
-            host_store_reachable = fut_host.result()
-            shared_cache_reachable = fut_shared.result()
-    elif host_store_target is not None:
-        host_store_reachable = probe_nix_http_cache(
-            host_store_target[0],
-            host_store_target[1],
-            host_store_target[2],
-            LOCAL_CACHE_PROBE_TIMEOUT,
-        )
-    elif shared_cache_target is not None:
-        shared_cache_reachable = probe_nix_http_cache(
-            shared_cache_target[0],
-            shared_cache_target[1],
-            shared_cache_target[2],
-            LOCAL_CACHE_PROBE_TIMEOUT,
-        )
+    else:
+        host_store_reachable = reachable(host_store_target)
+        shared_cache_reachable = reachable(shared_cache_target)
 
     substituters: list[str] = []
     if host_store_reachable and host_store_target is not None:

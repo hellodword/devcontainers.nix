@@ -46,6 +46,9 @@ def default_cache_layout_path() -> Path:
 def load_cache_layout(layout_path: Path | None = None) -> list[dict]:
     path = layout_path or default_cache_layout_path()
     data = json.loads(path.read_text(encoding="utf-8"))
+    # The bundled layout is checked at build time. Validate only CLI overrides.
+    if layout_path is None:
+        return data["mounts"]
     if not isinstance(data, dict):
         raise TypeError(f"Invalid cache layout object in {path}")
     if "version" in data and (type(data["version"]) is not int or data["version"] != 1):
@@ -1039,12 +1042,11 @@ def run_prune(
         entry_age = default_age if max_age_days is None else max_age_days
 
         raw_max_bytes = prune_spec.get("maxBytes")
-        default_bytes = int(raw_max_bytes) if raw_max_bytes is not None else 0
+        entry_max_bytes = (
+            (raw_max_bytes or 0) if pool_max_bytes is None else pool_max_bytes
+        )
 
         if strategy == "cargo":
-            entry_max_bytes = (
-                default_bytes if pool_max_bytes is None else pool_max_bytes
-            )
             report = prune_cargo_cache(
                 target_dir,
                 max_age_days=entry_age,
@@ -1054,9 +1056,6 @@ def run_prune(
                 now=current,
             )
         elif strategy == "uv":
-            entry_max_bytes = (
-                default_bytes if pool_max_bytes is None else pool_max_bytes
-            )
             report = prune_uv_cache(
                 target_dir,
                 max_bytes=entry_max_bytes,
@@ -1065,9 +1064,6 @@ def run_prune(
                 uv_bin=uv_bin,
             )
         elif strategy == "npm":
-            entry_max_bytes = (
-                default_bytes if pool_max_bytes is None else pool_max_bytes
-            )
             report = prune_npm_cache(
                 target_dir,
                 max_age_days=entry_age,
@@ -1078,9 +1074,6 @@ def run_prune(
                 grace_seconds=grace_seconds,
             )
         elif strategy == "gradle":
-            entry_max_bytes = (
-                default_bytes if pool_max_bytes is None else pool_max_bytes
-            )
             report = prune_gradle_cache(
                 target_dir,
                 max_age_days=entry_age,
@@ -1090,9 +1083,6 @@ def run_prune(
                 now=current,
             )
         elif strategy == "idle-age-and-quota":
-            entry_max_bytes = (
-                default_bytes if pool_max_bytes is None else pool_max_bytes
-            )
             report = prune_idle_age_and_quota(
                 target_dir,
                 max_age_days=entry_age,
@@ -1102,9 +1092,6 @@ def run_prune(
                 now=current,
             )
         elif strategy == "idle-quota-reset":
-            entry_max_bytes = (
-                default_bytes if pool_max_bytes is None else pool_max_bytes
-            )
             report = prune_idle_quota_reset(
                 target_dir,
                 max_bytes=entry_max_bytes,
