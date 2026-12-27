@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Lock-free single-path Nix binary cache publisher invoked via post-build-hook."""
+"""Signed single-path Nix binary cache publisher to ncps invoked via post-build-hook."""
 
 import argparse
+import base64
 import hashlib
+import http.client
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -24,6 +27,11 @@ STRUCTURED_NO_SUBST_RE = re.compile(r'\\"allowSubstitutes\\"\s*:\s*false\b')
 CHUNK_BYTES = 262144
 MAX_DRV_INSPECT_BYTES = 32 * 1024 * 1024
 STDERR_CAPTURE_LIMIT = 16384
+HEAD_TIMEOUT = 2.0
+UPLOAD_TIMEOUT = 60.0
+
+ed25519_public_key = state.ed25519_public_key
+ed25519_sign = state.ed25519_sign
 
 
 def debug_enabled(environ: dict[str, str]) -> bool:
@@ -61,16 +69,6 @@ def drv_disables_substitutes(drv_path_str: str) -> bool:
     )
 
 
-def resolve_cache_dir(cache_dir_override: Path | None = None) -> Path | None:
-    raw_dir = cache_dir_override or state.DEFAULT_SHARED_NIX_CACHE_DIR
-    cache_dir = state.validate_shared_cache_path(raw_dir)
-    if not cache_dir.exists() or cache_dir.is_symlink() or not cache_dir.is_dir():
-        return None
-    if not os.access(cache_dir, os.W_OK | os.X_OK):
-        return None
-    return cache_dir
-
-
 def store_hash_of(store_path: str) -> str | None:
     if not store_path.startswith("/nix/store/"):
         return None
@@ -81,6 +79,17 @@ def store_hash_of(store_path: str) -> str | None:
     if not STORE_HASH_RE.fullmatch(prefix):
         return None
     return prefix
+
+
+def resolve_upload_key(
+    upload_key_override: Path | None = None,
+) -> tuple[str, bytes, bytes] | None:
+    key_path = (
+        upload_key_override
+        if upload_key_override is not None
+        else state.DEFAULT_UPLOAD_KEY_PATH
+    )
+    return state.load_nix_secret_key_file(key_path)
 
 
 def query_path_info(paths: list[str], environ: dict[str, str]) -> dict[str, dict]:
@@ -109,6 +118,36 @@ def query_path_info(paths: list[str], environ: dict[str, str]) -> dict[str, dict
     return parsed
 
 
+def _normalize_references(references: list[str]) -> tuple[list[str], list[str]]:
+    full_refs = sorted(
+        {
+            ref if ref.startswith("/nix/store/") else f"/nix/store/{Path(ref).name}"
+            for ref in references
+            if ref
+        }
+    )
+    ref_basenames = [Path(ref).name for ref in full_refs]
+    return full_refs, ref_basenames
+
+
+def narinfo_fingerprint(
+    store_path: str,
+    *,
+    nar_hash: str,
+    nar_size: int,
+    references: list[str],
+) -> bytes:
+    full_refs, _ = _normalize_references(references)
+    return f"1;{store_path};{nar_hash};{nar_size};{','.join(full_refs)}".encode("ascii")
+
+
+def sign_narinfo_fingerprint(
+    key_name: str, seed: bytes, pub: bytes, fingerprint: bytes
+) -> str:
+    sig_raw = ed25519_sign(seed, pub, fingerprint)
+    return f"{key_name}:{base64.b64encode(sig_raw).decode('ascii')}"
+
+
 def format_narinfo(
     store_path: str,
     *,
@@ -119,8 +158,9 @@ def format_narinfo(
     references: list[str],
     deriver: str | None,
     ca: str | None,
+    signature: str,
 ) -> bytes:
-    ref_names = sorted(Path(ref).name for ref in references if ref)
+    _, ref_names = _normalize_references(references)
     lines = [
         f"StorePath: {store_path}",
         f"URL: nar/{file_nix32}.nar.zst",
@@ -135,7 +175,89 @@ def format_narinfo(
         lines.append(f"Deriver: {Path(deriver).name}")
     if ca:
         lines.append(f"CA: {ca}")
+    lines.append(f"Sig: {signature}")
     return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def _has_upstream_signature(info: dict, local_key_name: str) -> bool:
+    signatures = info.get("signatures") or []
+    if not isinstance(signatures, list):
+        return False
+    for raw_sig in signatures:
+        if not isinstance(raw_sig, str):
+            continue
+        sig = raw_sig.strip()
+        if not sig:
+            continue
+        if sig.split(":", 1)[0] != local_key_name:
+            return True
+    return False
+
+
+def _remote_has_narinfo(formatted_addr: str, store_hash: str) -> bool:
+    conn = http.client.HTTPConnection(formatted_addr, timeout=HEAD_TIMEOUT)
+    try:
+        conn.request("HEAD", f"/{store_hash}.narinfo")
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 200
+    finally:
+        conn.close()
+
+
+def _upload_nar_file(
+    formatted_addr: str, file_nix32: str, nar_path: Path, file_size: int
+) -> None:
+    target = f"/upload/nar/{file_nix32}.nar.zst"
+    conn = http.client.HTTPConnection(formatted_addr, timeout=UPLOAD_TIMEOUT)
+    try:
+        conn.putrequest("PUT", target)
+        conn.putheader("Content-Type", "application/x-nix-nar")
+        conn.putheader("Content-Length", str(file_size))
+        conn.endheaders()
+        sent = 0
+        with nar_path.open("rb") as handle:
+            while True:
+                chunk = handle.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                conn.send(chunk)
+                sent += len(chunk)
+        if sent != file_size:
+            raise RuntimeError(
+                f"short read while streaming {nar_path}: {sent} != {file_size}"
+            )
+        resp = conn.getresponse()
+        body = resp.read(512)
+        if resp.status not in {200, 201, 204, 409}:
+            detail = body.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"PUT {target} failed with HTTP {resp.status}: {detail}")
+    finally:
+        conn.close()
+
+
+def _upload_narinfo(
+    formatted_addr: str, store_hash: str, narinfo_payload: bytes
+) -> None:
+    target = f"/upload/{store_hash}.narinfo"
+    conn = http.client.HTTPConnection(formatted_addr, timeout=UPLOAD_TIMEOUT)
+    try:
+        conn.request(
+            "PUT",
+            target,
+            body=narinfo_payload,
+            headers={
+                "Content-Type": "text/x-nix-narinfo",
+                "Content-Length": str(len(narinfo_payload)),
+            },
+        )
+        resp = conn.getresponse()
+        body = resp.read(512)
+        if resp.status not in {200, 201, 204}:
+            detail = body.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"PUT {target} failed with HTTP {resp.status}: {detail}")
+    finally:
+        conn.close()
 
 
 def _drain_stream_bounded(
@@ -166,9 +288,17 @@ def _drain_stream_bounded(
 
 
 def dump_and_compress_nar(
-    store_path: str, staging_dir: Path, environ: dict[str, str]
+    store_path: str,
+    environ: dict[str, str],
+    *,
+    temp_dir: Path | None = None,
 ) -> tuple[Path, str, int]:
-    fd, tmp_nar = state.create_staging_temp(staging_dir, "nar", 0o644)
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix="devcontainer-nar-",
+        suffix=".tmp",
+        dir=str(temp_dir) if temp_dir is not None else None,
+    )
+    tmp_nar = Path(raw_tmp)
     clean_env = dict(environ)
     clean_env["NIX_PAGER"] = "cat"
     dump_proc: subprocess.Popen | None = None
@@ -218,7 +348,6 @@ def dump_and_compress_nar(
                 file_size += len(chunk)
                 out_handle.write(chunk)
             out_handle.flush()
-            os.fsync(out_handle.fileno())
         zstd_proc.stdout.close()
 
         zstd_proc.wait()
@@ -254,7 +383,7 @@ def dump_and_compress_nar(
 
 
 def publish_outputs(
-    environ: dict[str, str], *, cache_dir_override: Path | None = None
+    environ: dict[str, str], *, upload_key_override: Path | None = None
 ) -> int:
     raw_out = environ.get("OUT_PATHS", "").strip()
     if not raw_out:
@@ -262,97 +391,91 @@ def publish_outputs(
     if drv_disables_substitutes(environ.get("DRV_PATH", "")):
         return 0
 
-    cache_dir = resolve_cache_dir(cache_dir_override)
-    if cache_dir is None:
+    raw_addr = environ.get("DEVCONTAINER_SHARED_CACHE_ADDR", "").strip()
+    if not raw_addr:
         return 0
+    _, _, formatted_addr = state.parse_cache_endpoint(
+        raw_addr, "DEVCONTAINER_SHARED_CACHE_ADDR"
+    )
+
+    loaded_key = resolve_upload_key(upload_key_override)
+    if loaded_key is None:
+        return 0
+    key_name, seed, pub = loaded_key
 
     pending: list[tuple[str, str]] = []
+    seen_paths: set[str] = set()
     for candidate in raw_out.split():
+        if candidate in seen_paths:
+            continue
         store_hash = store_hash_of(candidate)
         if store_hash is None:
             continue
-        if (cache_dir / f"{store_hash}.narinfo").is_file():
-            continue
+        seen_paths.add(candidate)
         pending.append((candidate, store_hash))
     if not pending:
         return 0
 
-    nar_dir = cache_dir / "nar"
-    staging_dir = cache_dir / ".staging"
-    for directory in (
-        *(cache_dir / sub for sub in state.SHARED_CACHE_SUBDIRS),
-        staging_dir,
-    ):
-        directory.mkdir(mode=0o755, exist_ok=True)
-        if directory.is_symlink() or not directory.is_dir():
-            return 0
-    if not (cache_dir / "nix-cache-info").is_file():
-        state.publish_immutable_bytes(
-            cache_dir,
-            staging_dir,
-            Path("nix-cache-info"),
-            state.NIX_CACHE_INFO_TEXT.encode("ascii"),
-        )
-
     infos = query_path_info([item[0] for item in pending], environ)
 
-    staged_narinfos: list[tuple[str, bytes]] = []
     for store_path, store_hash in pending:
-        if (cache_dir / f"{store_hash}.narinfo").is_file():
-            continue
         info = infos.get(store_path)
         if not isinstance(info, dict):
+            continue
+        if _has_upstream_signature(info, key_name):
             continue
         nar_size = info.get("narSize")
         if not isinstance(nar_size, int) or nar_size < 0:
             continue
         nar_hash = state.normalize_sri_or_nix32_sha256(str(info.get("narHash") or ""))
-        tmp_nar, file_nix32, file_size = dump_and_compress_nar(
-            store_path, staging_dir, environ
+        if _remote_has_narinfo(formatted_addr, store_hash):
+            continue
+
+        references = list(info.get("references") or [])
+        fingerprint = narinfo_fingerprint(
+            store_path,
+            nar_hash=nar_hash,
+            nar_size=nar_size,
+            references=references,
         )
-        state.publish_immutable_file(
-            tmp_nar, nar_dir / f"{file_nix32}.nar.zst", refresh_existing=True
-        )
+        signature = sign_narinfo_fingerprint(key_name, seed, pub, fingerprint)
+
+        tmp_nar, file_nix32, file_size = dump_and_compress_nar(store_path, environ)
+        try:
+            _upload_nar_file(formatted_addr, file_nix32, tmp_nar, file_size)
+        finally:
+            tmp_nar.unlink(missing_ok=True)
+
         narinfo_payload = format_narinfo(
             store_path,
             file_nix32=file_nix32,
             file_size=file_size,
             nar_hash=nar_hash,
             nar_size=nar_size,
-            references=list(info.get("references") or []),
+            references=references,
             deriver=info.get("deriver"),
             ca=info.get("ca"),
+            signature=signature,
         )
-        staged_narinfos.append((store_hash, narinfo_payload))
+        _upload_narinfo(formatted_addr, store_hash, narinfo_payload)
 
-    if not staged_narinfos:
-        return 0
-
-    state.fsync_dir(nar_dir)
-    published_any = False
-    for store_hash, payload in staged_narinfos:
-        if state.publish_immutable_bytes(
-            cache_dir, staging_dir, Path(f"{store_hash}.narinfo"), payload
-        ):
-            published_any = True
-    if published_any:
-        state.fsync_dir(cache_dir)
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--cache-dir",
+        "--upload-key",
         type=Path,
         default=None,
-        help="Target shared file:// cache directory (defaults to /var/cache/devcontainer-nix)",
+        help="Path to the Nix Ed25519 upload secret key (defaults to /run/devcontainer-nix-upload.key)",
     )
     args = parser.parse_args(argv)
     try:
-        return publish_outputs(os.environ, cache_dir_override=args.cache_dir)
+        return publish_outputs(os.environ, upload_key_override=args.upload_key)
     except (
         state.StateError,
+        http.client.HTTPException,
         OSError,
         RuntimeError,
         subprocess.SubprocessError,

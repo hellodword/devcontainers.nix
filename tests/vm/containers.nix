@@ -64,6 +64,7 @@ let
     check_extension_projection(pathlib.Path.home())
   '';
   hostModules = import ./host-modules.nix;
+  ncpsPubKey = "devcontainer-local-1:R5qKwREJQgkNP38RhFlfDYev7KYt/Aak+pGyyGolQwQ=";
 in
 core.lib.testing.mkTest pkgs (_: {
   name = "devcontainers-containers-workflow";
@@ -102,7 +103,44 @@ core.lib.testing.mkTest pkgs (_: {
         qemu.options = [ "-cpu host" ];
       };
 
-      networking.firewall.enable = false;
+      services.ncps = {
+        enable = true;
+        server.addr = "172.17.0.1:37517";
+        analytics.reporting.enable = false;
+        cache = {
+          hostName = "machine";
+          maxSize = "2G";
+          lru.schedule = "15 * * * *";
+          signNarinfo = false;
+          allowPutVerb = true;
+          requireTrustedSignature = true;
+          trustedUploadKeys = [ ncpsPubKey ];
+          # ncps 0.10.1 requires at least one upstream URL at startup; closed loopback port 9 fails fast offline.
+          upstream.urls = [ "http://127.0.0.1:9" ];
+          upstream.publicKeys = [ ];
+        };
+      };
+
+      systemd.services.ncps = {
+        after = [ "docker.service" ];
+        requires = [ "docker.service" ];
+        wantedBy = [
+          "docker.service"
+          "multi-user.target"
+        ];
+      };
+
+      networking.firewall = {
+        enable = true;
+        interfaces."docker0".allowedTCPPorts = [
+          37516
+          37517
+        ];
+        interfaces."br-+".allowedTCPPorts = [
+          37516
+          37517
+        ];
+      };
 
       environment.systemPackages = [
         pkgs.python3
@@ -110,6 +148,7 @@ core.lib.testing.mkTest pkgs (_: {
     };
 
   testScript = ''
+    import base64
     import hashlib
     import json
     import runpy
@@ -123,7 +162,44 @@ core.lib.testing.mkTest pkgs (_: {
     CONCURRENT_LIFECYCLE_PY = ${builtins.toJSON "${concurrentLifecyclePy}"}
     EXPECTED_REVISION = ${builtins.toJSON expectedRevision}
     EXPECTED_PATHS = json.loads(${builtins.toJSON expectedStorePaths})
+    NCPS_PUBKEY = ${builtins.toJSON ncpsPubKey}
     IMAGE_REF = "ghcr.io/hellodword/devcontainers-dev:latest"
+
+    def _derive_ncps_secret_key() -> str:
+        p = 2**255 - 19
+        d = (-121665 * pow(121666, -1, p)) % p
+        bx = 15112221349535400772501151409588531511454012693041857206046113283949847762202
+        by = 46316835694926478169428394003475163141307993866256225615783033603165251855960
+
+        def add(p1, p2):
+            x1, y1, z1, t1 = p1
+            x2, y2, z2, t2 = p2
+            a = ((y1 - x1) * (y2 - x2)) % p
+            b = ((y1 + x1) * (y2 + x2)) % p
+            c = (2 * d * t1 * t2) % p
+            dd = (2 * z1 * z2) % p
+            e, f, g, h = (b - a) % p, (dd - c) % p, (dd + c) % p, (b + a) % p
+            return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+        seed = hashlib.sha256(b"devcontainer-ncps-vm-fixture-v1").digest()
+        scalar = int.from_bytes(hashlib.sha512(seed).digest()[:32], "little")
+        scalar = (scalar & ((1 << 254) - 8)) | (1 << 254)
+        res = (0, 1, 1, 0)
+        cur = (bx, by, 1, (bx * by) % p)
+        while scalar > 0:
+            if scalar & 1:
+                res = add(res, cur)
+            cur = add(cur, cur)
+            scalar >>= 1
+        inv_z = pow(res[2], -1, p)
+        px = (res[0] * inv_z) % p
+        py = (res[1] * inv_z) % p
+        pub = bytearray(py.to_bytes(32, "little"))
+        if px & 1:
+            pub[31] |= 0x80
+        key_name, expected_pub_b64 = NCPS_PUBKEY.split(":", 1)
+        assert base64.b64encode(bytes(pub)).decode("ascii") == expected_pub_b64
+        return f"{key_name}:{base64.b64encode(seed + bytes(pub)).decode('ascii')}"
 
     def q(val: str) -> str:
         return shlex.quote(str(val))
@@ -133,6 +209,7 @@ core.lib.testing.mkTest pkgs (_: {
 
     captures = [
         (machine, "docker", "journalctl -u docker --no-pager -n 200"),
+        (machine, "ncps", "journalctl -u ncps --no-pager -n 200"),
         (machine, "containers", "su - desktop -c 'docker ps -a'"),
     ]
 
@@ -140,6 +217,8 @@ core.lib.testing.mkTest pkgs (_: {
       start_all()
       machine.succeed("findmnt -n /var/lib/docker | grep -F /dev/vdb")
       machine.wait_for_unit("docker.service")
+      machine.wait_for_unit("ncps.service")
+      machine.wait_until_succeeds("curl -fsS http://172.17.0.1:37517/nix-cache-info >/dev/null", timeout=30)
       machine.wait_until_succeeds(as_desktop("docker info >/dev/null"), timeout=60)
       machine.succeed(
           "install -d -m 1777 /var/lib/docker/.load-tmp /var/tmp/devcontainer-load && "
@@ -349,17 +428,15 @@ core.lib.testing.mkTest pkgs (_: {
           finally:
               machine.succeed(as_desktop("docker rm -f check-latest"))
 
-      with subtest("3. Verify explicit opt-in host cache endpoints on 172.17.0.1:37515 and 172.17.0.1:37516"):
+      with subtest("3. Verify explicit opt-in host cache endpoints on 172.17.0.1:37516 and 172.17.0.1:37517"):
           machine.succeed(
               "rm -rf /tmp/mock-harmonia && mkdir -p /tmp/mock-harmonia && "
-              "systemd-run --unit=mock-oranc-37515 "
-              "python3 -m http.server 37515 --bind 172.17.0.1 && "
               "systemd-run --unit=mock-harmonia-37516 "
               "python3 -m http.server 37516 --bind 172.17.0.1 --directory /tmp/mock-harmonia"
           )
           try:
-              machine.wait_until_succeeds("curl -fsS http://172.17.0.1:37515/ >/dev/null", timeout=15)
               machine.wait_until_succeeds("curl -fsS http://172.17.0.1:37516/ >/dev/null", timeout=15)
+              machine.wait_until_succeeds("curl -fsS http://172.17.0.1:37517/nix-cache-info >/dev/null", timeout=15)
 
               default_rc, default_out = machine.execute(
                   as_desktop(
@@ -378,26 +455,44 @@ core.lib.testing.mkTest pkgs (_: {
                   timeout=60,
               )
               assert default_rc == 0, f"Default cache check failed (exit {default_rc}): {default_out!r}"
-              assert "172.17.0.1:37515" not in default_out, f"Unexpected local cache without explicit env: {default_out!r}"
               assert "172.17.0.1:37516" not in default_out, f"Unexpected host store cache without explicit env: {default_out!r}"
+              assert "172.17.0.1:37517" not in default_out, f"Unexpected shared ncps cache without explicit env: {default_out!r}"
 
-              explicit_env = "-e DEVCONTAINER_LOCAL_CACHE_ADDR=172.17.0.1:37515 -e DEVCONTAINER_HOST_STORE_CACHE_ADDR=172.17.0.1:37516"
+              rc_missing_key, out_missing_key = machine.execute(
+                  as_desktop(
+                      f"docker run --rm -e DEVCONTAINER_SHARED_CACHE_ADDR=172.17.0.1:37517 {IMAGE_REF} true 2>&1"
+                  ),
+                  timeout=30,
+              )
+              assert rc_missing_key == 2, (
+                  f"Expected exit 2 when DEVCONTAINER_SHARED_CACHE_PUBKEY is missing, got {rc_missing_key}: {out_missing_key!r}"
+              )
+
+              explicit_env = (
+                  "-e DEVCONTAINER_HOST_STORE_CACHE_ADDR=172.17.0.1:37516 "
+                  "-e DEVCONTAINER_SHARED_CACHE_ADDR=172.17.0.1:37517 "
+                  f"-e DEVCONTAINER_SHARED_CACHE_PUBKEY={q(NCPS_PUBKEY)}"
+              )
               probe_partial = machine.succeed(
                   as_desktop(
                       f"docker run --rm {explicit_env} {IMAGE_REF} bash -euo pipefail -c "
                       + q(
-                          "test -f /home/vscode/.local/state/devcontainer/nix-local-cache.conf && "
-                          "nix config show substituters"
+                          "conf=/home/vscode/.local/state/devcontainer/nix-local-cache.conf && "
+                          'test -f "$conf" && '
+                          '! grep -Fq "trusted=1" "$conf" && '
+                          '! grep -Fq "post-build-hook" "$conf" && '
+                          "nix config show substituters && "
+                          "nix config show trusted-public-keys"
                       )
                   ),
                   timeout=60,
               )
-              assert "http://172.17.0.1:37515/ghcr.io/hellodword/nixos-config-cache" in probe_partial, probe_partial
-              assert "http://172.17.0.1:37515/ghcr.io/hellodword/devcontainers-nix-cache" in probe_partial, probe_partial
+              assert "http://172.17.0.1:37517" in probe_partial, probe_partial
+              assert NCPS_PUBKEY in probe_partial, probe_partial
               assert "172.17.0.1:37516" not in probe_partial, f"Expected non-Nix 37516 HTTP server to be ignored: {probe_partial!r}"
 
               machine.succeed(
-                  "printf 'StoreDir: /nix/store\\nWantMassQuery: 1\\nPriority: 30\\n' > /tmp/mock-harmonia/nix-cache-info"
+                  "printf 'StoreDir: /nix/store\\nWantMassQuery: 1\\nPriority: 20\\n' > /tmp/mock-harmonia/nix-cache-info"
               )
               probe_both = machine.succeed(
                   as_desktop(
@@ -407,8 +502,9 @@ core.lib.testing.mkTest pkgs (_: {
                   timeout=60,
               )
               assert "http://172.17.0.1:37516" in probe_both, probe_both
+              assert "http://172.17.0.1:37517" in probe_both, probe_both
           finally:
-              machine.succeed("systemctl stop mock-oranc-37515.service mock-harmonia-37516.service && rm -rf /tmp/mock-harmonia")
+              machine.succeed("systemctl stop mock-harmonia-37516.service && rm -rf /tmp/mock-harmonia")
 
       with subtest("4. Verify 6-line Dockerfile thin UID=1234 GID=1235 derivation"):
           index_data = json.loads(machine.succeed(f"cat {q(OCI_DIR)}/index.json"))
@@ -465,7 +561,6 @@ core.lib.testing.mkTest pkgs (_: {
                           'test "$(id -g)" = 1235 && '
                           'test "$XDG_RUNTIME_DIR" = /run/user/1234 && '
                           'test "$(stat -c %a "$XDG_RUNTIME_DIR")" = 700 && '
-                          'test "$(stat -c %u:%g /var/cache/devcontainer-nix)" = 1234:1235 && '
                           'echo owned-by-derived > /workspaces/work/probe.txt'
                       )
                   ),
@@ -666,7 +761,7 @@ core.lib.testing.mkTest pkgs (_: {
           finally:
               machine.succeed(as_desktop("docker rm -f offline-nix"))
 
-      with subtest("7. Verify gVisor (--runtime=runsc), shared Nix cache publish/substitute, and isolated prune-caches"):
+      with subtest("7. Verify gVisor (--runtime=runsc), signed ncps single-path upload/substitute, and isolated prune-caches"):
           machine.succeed(
               as_desktop(
                   f"docker run --rm --runtime=runsc --network none {IMAGE_REF} bash -euo pipefail -c "
@@ -713,83 +808,115 @@ core.lib.testing.mkTest pkgs (_: {
 
           shared_drv_expr = "\n".join(
               [
+                  "{ tag }:",
                   "derivation {",
-                  '  name = "shared-cache-cross-runtime";',
+                  '  name = "shared-cache-" + tag;',
                   '  system = "x86_64-linux";',
                   f'  builder = "{EXPECTED_PATHS["bash"]}";',
                   "  args = [",
                   '    "-c"',
-                  f'    "printf \\"%s\\\\n\\" \\"{EXPECTED_PATHS["bash"]}-shared-ok\\" > \\"$out\\""',
+                  f'    "printf \\"%s-%s\\\\n\\" \\"{EXPECTED_PATHS["bash"]}-shared-ok\\" \\"$1\\" > \\"$out\\""',
+                  '    "--"',
+                  "    tag",
                   "  ];",
                   "}",
               ]
           )
-          shared_build_cmd = (
-              "set -euo pipefail; "
-              f"printf '%s' {q(shared_drv_expr)} > /tmp/shared-drv.nix; "
-              "out=$(nix build --impure --no-substitute --print-out-paths --no-link --file /tmp/shared-drv.nix); "
-              f'test "$(cat "$out")" = "{EXPECTED_PATHS["bash"]}-shared-ok"'
-          )
+
+          def mk_writer_cmd(tag: str) -> str:
+              return (
+                  "set -euo pipefail; "
+                  "grep -Fq 'post-build-hook' /home/vscode/.local/state/devcontainer/nix-local-cache.conf; "
+                  f"printf '%s' {q(shared_drv_expr)} > /tmp/shared-drv.nix; "
+                  f"for t in cross-runtime {tag}; do "
+                  'out=$(nix build --impure --no-substitute --print-out-paths --no-link --file /tmp/shared-drv.nix --argstr tag "$t"); '
+                  f'test "$(cat "$out")" = "{EXPECTED_PATHS["bash"]}-shared-ok-$t"; '
+                  "done"
+              )
+
           shared_subst_cmd = (
               "set -euo pipefail; "
+              "conf=/home/vscode/.local/state/devcontainer/nix-local-cache.conf; "
+              'test -f "$conf"; '
+              '! grep -Fq "trusted=1" "$conf"; '
+              '! grep -Fq "post-build-hook" "$conf"; '
+              'test "$(nix config show require-sigs)" = true; '
               f"printf '%s' {q(shared_drv_expr)} > /tmp/shared-drv.nix; "
-              "out=$(nix build --impure --substitute --max-jobs 0 --print-out-paths --no-link --file /tmp/shared-drv.nix); "
-              f'test "$(cat "$out")" = "{EXPECTED_PATHS["bash"]}-shared-ok"'
+              "for t in cross-runtime runc runsc; do "
+              'out=$(nix build --impure --substitute --max-jobs 0 --print-out-paths --no-link --file /tmp/shared-drv.nix --argstr tag "$t"); '
+              f'test "$(cat "$out")" = "{EXPECTED_PATHS["bash"]}-shared-ok-$t"; '
+              "done"
           )
+
+          ncps_secret_key = _derive_ncps_secret_key()
           cache_label = f"devcontainers.shared-cache={uuid.uuid4().hex}"
           cache_run = f"docker run --rm --label {cache_label}"
+          ncps_env = (
+              "--dns 127.0.0.1 "
+              "-e DEVCONTAINER_NIX_CACHE_DEBUG=1 "
+              "-e DEVCONTAINER_SHARED_CACHE_ADDR=172.17.0.1:37517 "
+              f"-e DEVCONTAINER_SHARED_CACHE_PUBKEY={q(NCPS_PUBKEY)}"
+          )
           machine.succeed(
-              "rm -rf /tmp/shared-nix-cache /tmp/shared-gomod /tmp/host-sentinel && "
-              "mkdir -p /tmp/shared-nix-cache /tmp/shared-gomod/example.com/v1 /tmp/host-sentinel && "
+              "rm -rf /tmp/ncps-upload.key /tmp/shared-gomod /tmp/host-sentinel && "
+              "mkdir -p /tmp/shared-gomod/example.com/v1 /tmp/host-sentinel && "
+              f"printf '%s\\n' {q(ncps_secret_key)} > /tmp/ncps-upload.key && "
+              "chown 1000:1000 /tmp/ncps-upload.key && "
+              "chmod 0400 /tmp/ncps-upload.key && "
               "printf 'HOST_SECRET_INTACT\\n' > /tmp/host-sentinel/token && "
               "chmod 0600 /tmp/host-sentinel/token && "
               "dd if=/dev/zero of=/tmp/shared-gomod/example.com/v1/blob bs=1024 count=8 status=none && "
               "ln -s /tmp/host-sentinel/token /tmp/shared-gomod/example.com/v1/escape && "
-              "chown -R 1000:1000 /tmp/shared-nix-cache /tmp/shared-gomod && "
+              "chown -R 1000:1000 /tmp/shared-gomod && "
               "chmod 0555 /tmp/shared-gomod/example.com/v1"
           )
           try:
-              writer_args = f"--network none -v /tmp/shared-nix-cache:/var/cache/devcontainer-nix {IMAGE_REF} bash -c {q(shared_build_cmd)}"
+              runc_args = (
+                  f"{ncps_env} -v /tmp/ncps-upload.key:/run/devcontainer-nix-upload.key:ro "
+                  f"{IMAGE_REF} bash -c {q(mk_writer_cmd('runc'))}"
+              )
+              runsc_args = (
+                  f"{ncps_env} -v /tmp/ncps-upload.key:/run/devcontainer-nix-upload.key:ro "
+                  f"{IMAGE_REF} bash -c {q(mk_writer_cmd('runsc'))}"
+              )
               concurrent_writers = f"""
     set -eu
     logs=$(mktemp -d)
     trap 'rm -rf "$logs"' EXIT
-    {cache_run} {writer_args} >"$logs/runc" 2>&1 & p1=$!
-    {cache_run} --runtime=runsc {writer_args} >"$logs/runsc" 2>&1 & p2=$!
+    {cache_run} {runc_args} >"$logs/runc" 2>&1 & p1=$!
+    {cache_run} --runtime=runsc {runsc_args} >"$logs/runsc" 2>&1 & p2=$!
     runc=0; runsc=0
     wait "$p1" || runc=$?
     wait "$p2" || runsc=$?
-    echo "Shared cache writers: runc=$runc runsc=$runsc"
+    echo "Shared ncps cache writers: runc=$runc runsc=$runsc"
     if (( runc || runsc )); then
       tail -c 4096 "$logs/runc" "$logs/runsc"
       exit 1
     fi
     """
               rc, output = machine.execute(as_desktop(concurrent_writers) + " 2>&1", timeout=240)
-              assert rc == 0, f"Shared cache writers failed (exit {rc}):\n{output}"
+              assert rc == 0, f"Shared ncps cache writers failed (exit {rc}):\n{output}"
               print(output.strip(), flush=True)
-              machine.succeed("compgen -G '/tmp/shared-nix-cache/*.narinfo' >/dev/null && compgen -G '/tmp/shared-nix-cache/nar/*.nar.zst' >/dev/null")
 
               machine.succeed(
                   as_desktop(
-                      f"{cache_run} --network none -v /tmp/shared-nix-cache:/var/cache/devcontainer-nix:ro {IMAGE_REF} bash -c {q(shared_subst_cmd)}"
+                      f"{cache_run} {ncps_env} {IMAGE_REF} bash -c {q(shared_subst_cmd)}"
                   ),
                   timeout=120,
               )
 
-              machine.succeed("touch -d '40 days ago' /tmp/shared-nix-cache/*.narinfo")
               prune_json = machine.succeed(
                   as_desktop(
                       f"{cache_run} --network none "
-                      f"-v /tmp/shared-nix-cache:/var/cache/devcontainer-nix "
+                      f"--entrypoint /usr/bin/devcontainer-runtime "
                       f"-v /tmp/shared-gomod:/home/vscode/.cache/go/pkg/mod "
-                      f"{IMAGE_REF} devcontainer-runtime prune-caches "
+                      f"{IMAGE_REF} prune-caches "
                       f"--pool-max-bytes 1024 --idle"
                   ),
                   timeout=120,
               ).strip()
               prune_data = json.loads(prune_json)
-              assert prune_data["pools"]["nix"]["removedNars"] >= 1, prune_data
+              assert "nix" not in prune_data["pools"], prune_data
               assert "go-mod" in prune_data["resetPools"], prune_data
               sentinel_text = machine.succeed("cat /tmp/host-sentinel/token").strip()
               assert sentinel_text == "HOST_SECRET_INTACT", sentinel_text
@@ -802,6 +929,6 @@ core.lib.testing.mkTest pkgs (_: {
                       rc, output = machine.execute(as_desktop("docker rm -f " + shlex.join(ids)) + " 2>&1", timeout=30)
                       remaining = machine.succeed(list_cache, timeout=30).strip()
                       assert not remaining, f"Shared cache containers still present: {remaining} (docker rm exit {rc}): {output}"
-                  machine.succeed("chmod -R u+w /tmp/shared-gomod 2>/dev/null || true; rm -rf /tmp/shared-nix-cache /tmp/shared-gomod /tmp/host-sentinel")
+                  machine.succeed("chmod -R u+w /tmp/shared-gomod 2>/dev/null || true; rm -rf /tmp/ncps-upload.key /tmp/shared-gomod /tmp/host-sentinel")
   '';
 })

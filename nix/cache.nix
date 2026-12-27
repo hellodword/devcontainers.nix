@@ -9,20 +9,14 @@ let
     repository = "${identity.repository}-private";
   };
 
-  supportsPrivateTarget = (builtins.functionArgs core.lib.cache.mkCacheConfig) ? privateTarget;
-
-  config = core.lib.cache.mkCacheConfig (
-    {
-      target = identity;
-      extraRepositories = [ core.lib.cache.coreIdentity ];
-      listenAddress = "172.17.0.1";
-      ciListenAddress = "127.0.0.2";
-      port = 37515;
-    }
-    // lib.optionalAttrs supportsPrivateTarget {
-      privateTarget = privateIdentity;
-    }
-  );
+  config = core.lib.cache.mkCacheConfig {
+    target = identity;
+    privateTarget = privateIdentity;
+    extraRepositories = [ core.lib.cache.coreIdentity ];
+    listenAddress = "127.0.0.1";
+    ciListenAddress = "127.0.0.2";
+    port = 37515;
+  };
 
   mkPolicy = args: core.lib.cache.mkPolicy ({ inherit lib; } // args);
 in

@@ -33,7 +33,6 @@ let
     inherit
       pkgs
       lib
-      cache
       system
       ;
     inherit (foundation) runtimeLibProfile buildLibProfile;

@@ -2,26 +2,16 @@
 {
   pkgs,
   lib,
-  cache,
   system ? pkgs.stdenv.hostPlatform.system,
   runtimeLibProfile ? "/home/vscode/.local/share/devpkg/runtime-libraries/profile",
   buildLibProfile ? "/home/vscode/.local/share/devpkg/build-libraries/profile",
 }:
 let
-  cacheRepos =
-    (cache.config.extraRepositories or [ ])
-    ++ lib.optional ((cache.config.target or null) != null) cache.config.target
-    ++ lib.optional ((cache.config.privateTarget or null) != null) cache.config.privateTarget;
-  localCacheReposJson = builtins.toJSON (
-    map (repo: "${repo.registry or "ghcr.io"}/${repo.repository}") cacheRepos
-  );
-
   runtimeLibrary = pkgs.runCommand "devcontainer-runtime-library" { } ''
     mkdir -p "$out"
     cp ${./devcontainer-runtime/state.py} "$out/devcontainer_state.py"
     cp ${./devcontainer-runtime/cache_gc.py} "$out/devcontainer_cache_gc.py"
     cp ${../data/cache-layout.json} "$out/cache-layout.json"
-    printf '%s\n' ${lib.escapeShellArg localCacheReposJson} > "$out/cache-repositories.json"
   '';
 
   writeShellApp =

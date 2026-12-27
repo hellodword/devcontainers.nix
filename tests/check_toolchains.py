@@ -382,7 +382,6 @@ def check_set_user_id(usr_root: Path) -> None:
         for d in (
             home_locked,
             root / "var" / "lib" / "devcontainer",
-            root / "var" / "cache" / "devcontainer-nix",
             root / "run" / "user" / "1000",
             root / "nix" / "store" / ".links",
             nix_locked,

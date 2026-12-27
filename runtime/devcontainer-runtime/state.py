@@ -1,9 +1,8 @@
 """Per-container and per-user state, shared by entrypoint, lifecycle hooks, and cache helpers."""
 
 import base64
-import errno
 import fcntl
-import json
+import hashlib
 import os
 import re
 import secrets
@@ -14,24 +13,165 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-DEFAULT_SHARED_NIX_CACHE_DIR = "/var/cache/devcontainer-nix"
+DEFAULT_UPLOAD_KEY_PATH = Path("/run/devcontainer-nix-upload.key")
 LOCAL_CACHE_PROBE_TIMEOUT = 0.1
-STAGING_MAX_AGE_SECONDS = 7200
 NIX32_ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz"
-NIX_CACHE_INFO_TEXT = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 10\n"
-SHARED_CACHE_SUBDIRS = ("nar", "realisations", "build-trace-v2", "log")
+PUBLIC_KEY_RE = re.compile(r"^[^ :\s]+:[A-Za-z0-9+/]{43}=$")
+SECRET_KEY_RE = re.compile(r"^([^ :\s]+):([A-Za-z0-9+/]{86}==)$")
+
+_ED25519_P = 2**255 - 19
+_ED25519_L = 2**252 + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, -1, _ED25519_P)) % _ED25519_P
+_ED25519_BX = (
+    15112221349535400772501151409588531511454012693041857206046113283949847762202
+)
+_ED25519_BY = (
+    46316835694926478169428394003475163141307993866256225615783033603165251855960
+)
+_ED25519_B = (
+    _ED25519_BX,
+    _ED25519_BY,
+    1,
+    (_ED25519_BX * _ED25519_BY) % _ED25519_P,
+)
 
 
 class StateError(Exception):
     pass
 
 
-def local_cache_repositories() -> tuple[str, ...]:
-    repos_file = Path(__file__).resolve().parent / "cache-repositories.json"
-    items = json.loads(repos_file.read_text(encoding="utf-8"))
-    if not isinstance(items, list) or not all(isinstance(x, str) and x for x in items):
-        raise StateError(f"invalid cache repository list in {repos_file}")
-    return tuple(items)
+def _ed25519_point_add(
+    p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED25519_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED25519_P
+    c = (2 * _ED25519_D * t1 * t2) % _ED25519_P
+    d = (2 * z1 * z2) % _ED25519_P
+    e = (b - a) % _ED25519_P
+    f = (d - c) % _ED25519_P
+    g = (d + c) % _ED25519_P
+    h = (b + a) % _ED25519_P
+    return (
+        (e * f) % _ED25519_P,
+        (g * h) % _ED25519_P,
+        (f * g) % _ED25519_P,
+        (e * h) % _ED25519_P,
+    )
+
+
+def _ed25519_scalar_mult(
+    scalar: int, point: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    result = (0, 1, 1, 0)
+    addend = point
+    k = scalar
+    while k > 0:
+        if k & 1:
+            result = _ed25519_point_add(result, addend)
+        addend = _ed25519_point_add(addend, addend)
+        k >>= 1
+    return result
+
+
+def _ed25519_encode_point(point: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = point
+    inv_z = pow(z, -1, _ED25519_P)
+    px = (x * inv_z) % _ED25519_P
+    py = (y * inv_z) % _ED25519_P
+    encoded = bytearray(py.to_bytes(32, "little"))
+    if px & 1:
+        encoded[31] |= 0x80
+    return bytes(encoded)
+
+
+def ed25519_public_key(seed: bytes) -> bytes:
+    if len(seed) != 32:
+        raise StateError(f"expected 32-byte Ed25519 seed, got {len(seed)} bytes")
+    digest = hashlib.sha512(seed).digest()
+    scalar = int.from_bytes(digest[:32], "little")
+    scalar &= (1 << 254) - 8
+    scalar |= 1 << 254
+    return _ed25519_encode_point(_ed25519_scalar_mult(scalar, _ED25519_B))
+
+
+def ed25519_sign(seed: bytes, pub: bytes, message: bytes) -> bytes:
+    if len(seed) != 32 or len(pub) != 32:
+        raise StateError("Ed25519 signing requires 32-byte seed and 32-byte public key")
+    digest = hashlib.sha512(seed).digest()
+    scalar = int.from_bytes(digest[:32], "little")
+    scalar &= (1 << 254) - 8
+    scalar |= 1 << 254
+    prefix = digest[32:]
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED25519_L
+    r_encoded = _ed25519_encode_point(_ed25519_scalar_mult(r, _ED25519_B))
+    k = (
+        int.from_bytes(hashlib.sha512(r_encoded + pub + message).digest(), "little")
+        % _ED25519_L
+    )
+    s = (r + k * scalar) % _ED25519_L
+    return r_encoded + s.to_bytes(32, "little")
+
+
+def parse_nix_public_key(text: str) -> str:
+    stripped = text.strip()
+    if PUBLIC_KEY_RE.fullmatch(stripped) is None:
+        raise StateError(f"invalid Nix public key: {text!r}")
+    _, b64_part = stripped.split(":", 1)
+    try:
+        raw = base64.b64decode(b64_part, validate=True)
+    except ValueError as exc:
+        raise StateError(f"invalid Nix public key base64: {text!r}") from exc
+    if len(raw) != 32 or base64.b64encode(raw).decode("ascii") != b64_part:
+        raise StateError(f"invalid 32-byte Nix public key: {text!r}")
+    return stripped
+
+
+def parse_nix_secret_key(text: str) -> tuple[str, bytes, bytes]:
+    stripped = text.strip()
+    match = SECRET_KEY_RE.fullmatch(stripped)
+    if match is None:
+        raise StateError("invalid Nix Ed25519 secret key format")
+    key_name, b64_part = match.group(1), match.group(2)
+    try:
+        raw = base64.b64decode(b64_part, validate=True)
+    except ValueError as exc:
+        raise StateError("invalid Nix Ed25519 secret key base64") from exc
+    if len(raw) != 64 or base64.b64encode(raw).decode("ascii") != b64_part:
+        raise StateError("invalid 64-byte Nix Ed25519 secret key")
+    seed, pub = raw[:32], raw[32:]
+    if ed25519_public_key(seed) != pub:
+        raise StateError("Nix Ed25519 secret key public half does not match seed")
+    return key_name, seed, pub
+
+
+def load_nix_secret_key_file(key_path: Path) -> tuple[str, bytes, bytes] | None:
+    if not _is_plain_file(key_path) or not os.access(key_path, os.R_OK):
+        return None
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(key_path, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            raw = handle.read(4097)
+    except OSError:
+        if fd >= 0:
+            os.close(fd)
+        return None
+    if not raw or len(raw) > 4096:
+        return None
+    try:
+        return parse_nix_secret_key(raw.decode("ascii"))
+    except (UnicodeDecodeError, StateError):
+        return None
 
 
 def valid_machine_id(value: str) -> bool:
@@ -76,139 +216,6 @@ def normalize_sri_or_nix32_sha256(nar_hash: str) -> str:
         raw = base64.b64decode(nar_hash.removeprefix("sha256-"))
         return "sha256:" + to_nix32_sha256(raw)
     raise StateError(f"unsupported SHA-256 hash representation: {nar_hash!r}")
-
-
-def fsync_dir(directory: Path) -> None:
-    flags = os.O_RDONLY | os.O_CLOEXEC
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
-def create_staging_temp(
-    staging_dir: Path, prefix: str, mode: int = 0o644
-) -> tuple[int, Path]:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    for _ in range(16):
-        candidate = staging_dir / f"{prefix}-{secrets.token_hex(16)}.tmp"
-        try:
-            fd = os.open(candidate, flags, mode)
-            return fd, candidate
-        except FileExistsError:
-            continue
-    raise StateError(f"failed to allocate unique staging file in {staging_dir}")
-
-
-def _refresh_existing_regular_file(dest_path: Path) -> bool:
-    """Refresh timestamps on an existing regular file; return False if concurrently removed."""
-    try:
-        st = os.lstat(dest_path)
-    except FileNotFoundError:
-        return False
-    if not stat.S_ISREG(st.st_mode):
-        raise StateError(f"existing destination is not a regular file: {dest_path}")
-    try:
-        os.utime(dest_path, None, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def publish_immutable_file(
-    tmp_path: Path, dest_path: Path, *, refresh_existing: bool = True
-) -> bool:
-    try:
-        for _ in range(8):
-            try:
-                os.link(tmp_path, dest_path)
-                return True
-            except FileExistsError:
-                if not refresh_existing:
-                    return False
-                if _refresh_existing_regular_file(dest_path):
-                    return False
-                continue
-            except OSError as exc:
-                if exc.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS}:
-                    raise
-                if dest_path.exists() or dest_path.is_symlink():
-                    if not refresh_existing:
-                        return False
-                    if _refresh_existing_regular_file(dest_path):
-                        return False
-                    continue
-                os.replace(tmp_path, dest_path)
-                return True
-        raise StateError(
-            f"failed to publish {dest_path} after repeated concurrent removals"
-        )
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
-def publish_immutable_bytes(
-    cache_dir: Path, staging_dir: Path, rel_target: Path, payload: bytes
-) -> bool:
-    fd, tmp_path = create_staging_temp(staging_dir, "meta", 0o644)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        return publish_immutable_file(tmp_path, cache_dir / rel_target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def sweep_stale_staging(
-    staging_dir: Path,
-    *,
-    max_age_seconds: float = STAGING_MAX_AGE_SECONDS,
-    now: float | None = None,
-    dry_run: bool = False,
-) -> tuple[int, int]:
-    if not staging_dir.exists() or staging_dir.is_symlink() or not staging_dir.is_dir():
-        return 0, 0
-    current = time.time() if now is None else now
-    removed_files = 0
-    reclaimed_bytes = 0
-    try:
-        entries = list(os.scandir(staging_dir))
-    except OSError:
-        return 0, 0
-    for entry in entries:
-        if not entry.name.endswith(".tmp"):
-            continue
-        try:
-            st = entry.stat(follow_symlinks=False)
-        except OSError:
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        if current - st.st_mtime < max_age_seconds:
-            continue
-        if not dry_run:
-            try:
-                os.unlink(entry.path)
-            except OSError:
-                continue
-        removed_files += 1
-        reclaimed_bytes += st.st_size
-    return removed_files, reclaimed_bytes
 
 
 def read_machine_id(path: Path) -> str | None:
@@ -384,7 +391,7 @@ def ensure_xdg(environ: dict[str, str], runtime_dir: str | None = None) -> None:
 
 
 def parse_cache_endpoint(
-    raw_addr: str, env_name: str = "DEVCONTAINER_LOCAL_CACHE_ADDR"
+    raw_addr: str, env_name: str = "DEVCONTAINER_SHARED_CACHE_ADDR"
 ) -> tuple[str, int, str]:
     raw_addr = raw_addr.strip()
     if raw_addr.startswith("["):
@@ -404,27 +411,6 @@ def parse_cache_endpoint(
     if port < 1 or port > 65535:
         raise StateError(f"port out of range in {env_name}: {port}")
     return host, port, formatted
-
-
-def validate_shared_cache_path(raw_dir: str | Path) -> Path:
-    raw_text = str(raw_dir)
-    if not raw_text or raw_text != raw_text.strip():
-        raise StateError(f"invalid shared Nix cache path: {raw_text!r}")
-    if any(ch.isspace() or ch in "?#&%" for ch in raw_text):
-        raise StateError(
-            f"shared Nix cache path must not contain whitespace or URL query characters: {raw_text!r}"
-        )
-    path = Path(raw_text)
-    if not path.is_absolute() or ".." in path.parts:
-        raise StateError(
-            f"shared Nix cache path must be an absolute normalized path: {raw_text!r}"
-        )
-    for candidate in (*reversed(path.parents), path):
-        if candidate.is_symlink():
-            raise StateError(
-                f"shared Nix cache path must not traverse symlinks: {candidate}"
-            )
-    return path
 
 
 def _is_plain_dir(path: Path) -> bool:
@@ -468,61 +454,6 @@ def has_non_loopback_interface(
     if not interfaces:
         return True
     return any(iface != "lo" for iface in interfaces)
-
-
-def prepare_shared_nix_cache(
-    mounts: set[Path],
-    post_build_hook: str | None,
-    *,
-    cache_dir_path: Path | str = DEFAULT_SHARED_NIX_CACHE_DIR,
-) -> tuple[str | None, str | None]:
-    cache_dir = validate_shared_cache_path(cache_dir_path)
-    if not on_mount(cache_dir, mounts):
-        return None, None
-    if not _is_plain_dir(cache_dir):
-        return None, None
-
-    uri = f"file://{cache_dir}?trusted=1&priority=10"
-
-    if _is_writable_dir(cache_dir):
-        try:
-            for sub in (*SHARED_CACHE_SUBDIRS, ".staging"):
-                subdir = cache_dir / sub
-                subdir.mkdir(mode=0o755, exist_ok=True)
-                if not _is_plain_dir(subdir):
-                    return None, None
-            info_file = cache_dir / "nix-cache-info"
-            if not _is_plain_file(info_file):
-                if info_file.is_symlink() or info_file.exists():
-                    return None, None
-                created = publish_immutable_bytes(
-                    cache_dir,
-                    cache_dir / ".staging",
-                    Path("nix-cache-info"),
-                    NIX_CACHE_INFO_TEXT.encode("ascii"),
-                )
-                if created:
-                    fsync_dir(cache_dir)
-            sweep_stale_staging(cache_dir / ".staging")
-        except OSError:
-            return None, None
-
-        return uri, post_build_hook
-
-    # Read-only mount: LocalBinaryCacheStore::init requires nix-cache-info and all cache subdirs.
-    if _is_plain_file(cache_dir / "nix-cache-info") and all(
-        _is_plain_dir(cache_dir / sub) for sub in SHARED_CACHE_SUBDIRS
-    ):
-        return uri, None
-    return None, None
-
-
-def probe_tcp_endpoint(host: str, port: int, timeout: float) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
 
 
 def probe_nix_http_cache(host: str, port: int, formatted: str, timeout: float) -> bool:
@@ -593,24 +524,13 @@ def refresh_local_cache(
     post_build_hook: str | None = None,
     has_external_net: bool | None = None,
     *,
-    shared_cache_dir: Path | str = DEFAULT_SHARED_NIX_CACHE_DIR,
+    upload_key_path: Path | str | None = None,
 ) -> bool:
+    del mounts
     home = environ.get("HOME") or "/home/vscode"
     state_home = Path(environ.get("XDG_STATE_HOME") or (Path(home) / ".local/state"))
     state_dir = state_home / "devcontainer"
     conf_path = state_dir / "nix-local-cache.conf"
-
-    active_mounts = mount_points() if mounts is None else mounts
-    shared_uri, active_hook = prepare_shared_nix_cache(
-        active_mounts, post_build_hook, cache_dir_path=shared_cache_dir
-    )
-
-    raw_oranc_addr = environ.get("DEVCONTAINER_LOCAL_CACHE_ADDR", "").strip()
-    oranc_target = (
-        parse_cache_endpoint(raw_oranc_addr, "DEVCONTAINER_LOCAL_CACHE_ADDR")
-        if raw_oranc_addr
-        else None
-    )
 
     raw_host_addr = environ.get("DEVCONTAINER_HOST_STORE_CACHE_ADDR", "").strip()
     host_store_target = (
@@ -619,16 +539,25 @@ def refresh_local_cache(
         else None
     )
 
-    oranc_reachable = False
-    host_store_reachable = False
-    if oranc_target is not None and host_store_target is not None:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_oranc = pool.submit(
-                probe_tcp_endpoint,
-                oranc_target[0],
-                oranc_target[1],
-                LOCAL_CACHE_PROBE_TIMEOUT,
+    raw_shared_addr = environ.get("DEVCONTAINER_SHARED_CACHE_ADDR", "").strip()
+    shared_cache_target = (
+        parse_cache_endpoint(raw_shared_addr, "DEVCONTAINER_SHARED_CACHE_ADDR")
+        if raw_shared_addr
+        else None
+    )
+    shared_pubkey: str | None = None
+    if shared_cache_target is not None:
+        raw_pubkey = environ.get("DEVCONTAINER_SHARED_CACHE_PUBKEY", "").strip()
+        if not raw_pubkey:
+            raise StateError(
+                "DEVCONTAINER_SHARED_CACHE_PUBKEY is required when DEVCONTAINER_SHARED_CACHE_ADDR is set"
             )
+        shared_pubkey = parse_nix_public_key(raw_pubkey)
+
+    host_store_reachable = False
+    shared_cache_reachable = False
+    if host_store_target is not None and shared_cache_target is not None:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             fut_host = pool.submit(
                 probe_nix_http_cache,
                 host_store_target[0],
@@ -636,12 +565,15 @@ def refresh_local_cache(
                 host_store_target[2],
                 LOCAL_CACHE_PROBE_TIMEOUT,
             )
-            oranc_reachable = fut_oranc.result()
+            fut_shared = pool.submit(
+                probe_nix_http_cache,
+                shared_cache_target[0],
+                shared_cache_target[1],
+                shared_cache_target[2],
+                LOCAL_CACHE_PROBE_TIMEOUT,
+            )
             host_store_reachable = fut_host.result()
-    elif oranc_target is not None:
-        oranc_reachable = probe_tcp_endpoint(
-            oranc_target[0], oranc_target[1], LOCAL_CACHE_PROBE_TIMEOUT
-        )
+            shared_cache_reachable = fut_shared.result()
     elif host_store_target is not None:
         host_store_reachable = probe_nix_http_cache(
             host_store_target[0],
@@ -649,30 +581,49 @@ def refresh_local_cache(
             host_store_target[2],
             LOCAL_CACHE_PROBE_TIMEOUT,
         )
-
-    substituters: list[str] = []
-    if shared_uri is not None:
-        substituters.append(shared_uri)
-    if host_store_reachable and host_store_target is not None:
-        substituters.append(f"http://{host_store_target[2]}?trusted=1&priority=20")
-    if oranc_reachable and oranc_target is not None:
-        substituters.extend(
-            f"http://{oranc_target[2]}/{repo}" for repo in local_cache_repositories()
+    elif shared_cache_target is not None:
+        shared_cache_reachable = probe_nix_http_cache(
+            shared_cache_target[0],
+            shared_cache_target[1],
+            shared_cache_target[2],
+            LOCAL_CACHE_PROBE_TIMEOUT,
         )
 
-    if not substituters and active_hook is None:
+    substituters: list[str] = []
+    if host_store_reachable and host_store_target is not None:
+        substituters.append(f"http://{host_store_target[2]}?trusted=1&priority=20")
+    if shared_cache_reachable and shared_cache_target is not None:
+        substituters.append(f"http://{shared_cache_target[2]}?priority=30")
+
+    if not substituters:
         conf_path.unlink(missing_ok=True)
         return False
+
+    key_path = (
+        Path(upload_key_path)
+        if upload_key_path is not None
+        else DEFAULT_UPLOAD_KEY_PATH
+    )
+    active_hook = (
+        post_build_hook
+        if (
+            shared_cache_reachable
+            and bool(post_build_hook)
+            and load_nix_secret_key_file(key_path) is not None
+        )
+        else None
+    )
 
     external_net = (
         has_non_loopback_interface() if has_external_net is None else has_external_net
     )
     lines: list[str] = []
-    if substituters:
-        if not external_net and not host_store_reachable and not oranc_reachable:
-            lines.append(f"substituters = {' '.join(substituters)}")
-        else:
-            lines.append(f"extra-substituters = {' '.join(substituters)}")
+    if not external_net:
+        lines.append(f"substituters = {' '.join(substituters)}")
+    else:
+        lines.append(f"extra-substituters = {' '.join(substituters)}")
+    if shared_cache_reachable and shared_pubkey is not None:
+        lines.append(f"extra-trusted-public-keys = {shared_pubkey}")
     if active_hook is not None:
         lines.append(f"post-build-hook = {active_hook}")
     lines.append("fallback = true")

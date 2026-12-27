@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import http.server
 import importlib.machinery
 import importlib.util
@@ -61,17 +63,183 @@ def _serve_http(body: bytes, status_code: int = 200):
     return server, f"127.0.0.1:{port}"
 
 
-def _run_post_build_worker(args: tuple[str, str, str, str]) -> int:
-    post_build_hook, cache_dir, out_path, drv_path = args
+class _MockNcpsServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], handler_cls) -> None:
+        super().__init__(server_address, handler_cls)
+        self.lock = threading.Lock()
+        self.nars: dict[str, bytes] = {}
+        self.narinfos: dict[str, bytes] = {}
+        self.violations: list[str] = []
+        self.head_narinfo_count = 0
+        self.put_nar_count = 0
+        self.put_narinfo_count = 0
+
+
+class _MockNcpsHandler(http.server.BaseHTTPRequestHandler):
+    server: _MockNcpsServer
+
+    def _send_bytes(
+        self,
+        status: int,
+        content_type: str,
+        payload: bytes,
+        *,
+        head_only: bool = False,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if not head_only and payload:
+            self.wfile.write(payload)
+
+    def _handle_read(self, *, head_only: bool) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/nix-cache-info":
+            info = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n"
+            self._send_bytes(200, "text/x-nix-cache-info", info, head_only=head_only)
+            return
+        if path.startswith("/") and "/" not in path[1:] and path.endswith(".narinfo"):
+            name = path[1:]
+            with self.server.lock:
+                if head_only:
+                    self.server.head_narinfo_count += 1
+                payload = self.server.narinfos.get(name)
+            if payload is None:
+                self._send_bytes(404, "text/plain", b"", head_only=head_only)
+            else:
+                self._send_bytes(
+                    200, "text/x-nix-narinfo", payload, head_only=head_only
+                )
+            return
+        if path.startswith("/nar/") and "/" not in path.removeprefix("/nar/"):
+            nar_name = path.removeprefix("/nar/")
+            with self.server.lock:
+                payload = self.server.nars.get(nar_name)
+            if payload is None:
+                self._send_bytes(404, "text/plain", b"", head_only=head_only)
+            else:
+                self._send_bytes(
+                    200, "application/x-nix-nar", payload, head_only=head_only
+                )
+            return
+        self._send_bytes(404, "text/plain", b"", head_only=head_only)
+
+    def do_HEAD(self) -> None:
+        self._handle_read(head_only=True)
+
+    def do_GET(self) -> None:
+        self._handle_read(head_only=False)
+
+    def do_PUT(self) -> None:
+        path = self.path.split("?", 1)[0]
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or not raw_len.isdigit():
+            with self.server.lock:
+                self.server.violations.append(
+                    f"missing Content-Length on PUT {path}: {raw_len!r}"
+                )
+            self._send_bytes(411, "text/plain", b"Length Required\n")
+            return
+        body = self.rfile.read(int(raw_len, 10))
+
+        if path.startswith("/upload/nar/") and "/" not in path.removeprefix(
+            "/upload/nar/"
+        ):
+            nar_name = path.removeprefix("/upload/nar/")
+            ctype = self.headers.get("Content-Type", "")
+            with self.server.lock:
+                if ctype != "application/x-nix-nar":
+                    self.server.violations.append(
+                        f"unexpected NAR Content-Type {ctype!r} on {path}"
+                    )
+                if not body:
+                    self.server.violations.append(f"empty NAR upload on {path}")
+                self.server.nars[nar_name] = body
+                self.server.put_nar_count += 1
+            self._send_bytes(204, "text/plain", b"")
+            return
+
+        if (
+            path.startswith("/upload/")
+            and "/" not in path.removeprefix("/upload/")
+            and path.endswith(".narinfo")
+        ):
+            info_name = path.removeprefix("/upload/")
+            ctype = self.headers.get("Content-Type", "")
+            text = body.decode("utf-8", errors="replace")
+            url_nar_name = ""
+            sig_value = ""
+            for line in text.splitlines():
+                if line.startswith("URL:"):
+                    raw_url = line.split(":", 1)[1].strip()
+                    if raw_url.startswith("nar/"):
+                        url_nar_name = raw_url.removeprefix("nar/")
+                elif line.startswith("Sig:"):
+                    sig_value = line.split(":", 1)[1].strip()
+
+            with self.server.lock:
+                if ctype != "text/x-nix-narinfo":
+                    self.server.violations.append(
+                        f"unexpected narinfo Content-Type {ctype!r} on {path}"
+                    )
+                if not url_nar_name or url_nar_name not in self.server.nars:
+                    self.server.violations.append(
+                        f"narinfo {info_name} uploaded before NAR {url_nar_name!r}"
+                    )
+                    self._send_bytes(409, "text/plain", b"missing NAR\n")
+                    return
+                if not sig_value:
+                    self.server.violations.append(
+                        f"narinfo {info_name} missing Sig header"
+                    )
+                    self._send_bytes(400, "text/plain", b"missing Sig\n")
+                    return
+                self.server.narinfos[info_name] = body
+                self.server.put_narinfo_count += 1
+            self._send_bytes(204, "text/plain", b"")
+            return
+
+        self._send_bytes(404, "text/plain", b"")
+
+    def log_message(self, format: str, *args) -> None:
+        return
+
+
+def _serve_mock_ncps() -> tuple[_MockNcpsServer, str]:
+    server = _MockNcpsServer(("127.0.0.1", 0), _MockNcpsHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"127.0.0.1:{port}"
+
+
+def _derive_test_keypair(label: bytes, key_name: str) -> tuple[str, str]:
+    seed = hashlib.sha256(label).digest()
+    pub = state.ed25519_public_key(seed)
+    pub_str = f"{key_name}:{base64.b64encode(pub).decode('ascii')}"
+    sec_str = f"{key_name}:{base64.b64encode(seed + pub).decode('ascii')}"
+    return pub_str, sec_str
+
+
+def _run_post_build_worker(args: tuple[str, str, str, str, str]) -> int:
+    post_build_hook, cache_addr, key_file, out_path, drv_path = args
     env = dict(os.environ)
     env["DEVCONTAINER_NIX_CACHE_DEBUG"] = "1"
+    env["DEVCONTAINER_SHARED_CACHE_ADDR"] = cache_addr
     env["OUT_PATHS"] = out_path
     if drv_path:
         env["DRV_PATH"] = drv_path
     else:
         env.pop("DRV_PATH", None)
+    cmd = [post_build_hook]
+    if key_file:
+        cmd.extend(["--upload-key", key_file])
     res = subprocess.run(
-        [post_build_hook, "--cache-dir", cache_dir],
+        cmd,
         env=env,
         capture_output=True,
         text=True,
@@ -85,6 +253,7 @@ def _run_post_build_worker(args: tuple[str, str, str, str]) -> int:
 
 
 def test_discovery_and_probes(work_dir: Path) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
     home = work_dir / "home"
     state_home = home / ".local" / "state"
     conf_file = state_home / "devcontainer" / "nix-local-cache.conf"
@@ -99,150 +268,177 @@ def test_discovery_and_probes(work_dir: Path) -> None:
         lines = conf_file.read_text(encoding="utf-8").splitlines()
         assert lines == list(expected_lines), lines
 
-    # 1. Unmounted cache dir and no explicit host endpoints -> no config file written.
-    unmounted_cache = work_dir / "unmounted-nix-cache"
-    unmounted_cache.mkdir(parents=True)
-    assert not state.refresh_local_cache(
-        base_env,
-        mounts=set(),
-        post_build_hook=hook_path,
-        shared_cache_dir=unmounted_cache,
+    pub_key, sec_key = _derive_test_keypair(
+        b"devcontainer-discovery-fixture-v1", "devcontainer-local-1"
     )
-    assert not conf_file.exists()
+    key_name, seed, pub = state.parse_nix_secret_key(sec_key)
+    assert key_name == "devcontainer-local-1"
+    assert state.parse_nix_public_key(pub_key) == pub_key
 
-    # 2. Writable mounted shared cache initializes structure, sweeps stale .tmp, and wires hook.
-    rw_cache = work_dir / "rw-nix-cache"
-    shared_uri = f"file://{rw_cache}?trusted=1&priority=10"
-    hook_line = f"post-build-hook = {hook_path}"
-    (rw_cache / ".staging").mkdir(parents=True)
-    stale_tmp = rw_cache / ".staging" / "nar-deadbeef.tmp"
-    stale_tmp.write_bytes(b"partial")
-    old_ts = time.time() - (state.STAGING_MAX_AGE_SECONDS + 120)
-    os.utime(stale_tmp, (old_ts, old_ts))
-
-    assert state.refresh_local_cache(
-        base_env,
-        mounts={rw_cache},
-        post_build_hook=hook_path,
-        has_external_net=True,
-        shared_cache_dir=rw_cache,
+    # Corrupting the public half of a 64-byte secret key must fail validation.
+    bad_pub = bytes([pub[0] ^ 0x01]) + pub[1:]
+    bad_sec_key = (
+        f"devcontainer-local-1:{base64.b64encode(seed + bad_pub).decode('ascii')}"
     )
-    assert (rw_cache / "nix-cache-info").is_file()
-    for sub in state.SHARED_CACHE_SUBDIRS:
-        assert (rw_cache / sub).is_dir(), sub
-    assert not stale_tmp.exists(), "Expected stale .staging/*.tmp to be swept"
-    assert_cache_config(
-        f"extra-substituters = {shared_uri}", hook_line, "fallback = true"
-    )
+    for invalid_sec in ("", "no-colon", "k:AAAA", bad_sec_key):
+        try:
+            state.parse_nix_secret_key(invalid_sec)
+        except state.StateError:
+            pass
+        else:
+            raise AssertionError(
+                f"Expected StateError for invalid secret key {invalid_sec!r}"
+            )
 
-    assert state.refresh_local_cache(
-        base_env,
-        mounts={rw_cache},
-        post_build_hook=hook_path,
-        has_external_net=False,
-        shared_cache_dir=rw_cache,
-    )
-    assert_cache_config(f"substituters = {shared_uri}", hook_line, "fallback = true")
+    valid_key_file = work_dir / "upload.key"
+    valid_key_file.write_text(sec_key + "\n", encoding="utf-8")
+    os.chmod(valid_key_file, 0o400)
 
-    # 3. Read-only mount: incomplete directory is skipped; initialized directory enables read-only substituter without hook.
-    ro_incomplete = work_dir / "ro-incomplete"
-    ro_incomplete.mkdir()
-    os.chmod(ro_incomplete, 0o555)
-    try:
-        assert not state.refresh_local_cache(
-            base_env,
-            mounts={ro_incomplete},
-            post_build_hook=hook_path,
-            shared_cache_dir=ro_incomplete,
-        )
-        assert not conf_file.exists()
-    finally:
-        os.chmod(ro_incomplete, 0o755)
+    missing_key_file = work_dir / "missing-upload.key"
+    symlink_key_file = work_dir / "symlink-upload.key"
+    os.symlink(valid_key_file, symlink_key_file)
+    invalid_key_file = work_dir / "invalid-upload.key"
+    invalid_key_file.write_text(bad_sec_key + "\n", encoding="utf-8")
+    unreadable_key_file = work_dir / "unreadable-upload.key"
+    unreadable_key_file.write_text(sec_key + "\n", encoding="utf-8")
+    os.chmod(unreadable_key_file, 0o000)
 
-    os.chmod(rw_cache, 0o555)
-    try:
-        assert state.refresh_local_cache(
-            base_env,
-            mounts={rw_cache},
-            post_build_hook=hook_path,
-            has_external_net=True,
-            shared_cache_dir=rw_cache,
-        )
-        assert_cache_config(f"extra-substituters = {shared_uri}", "fallback = true")
-    finally:
-        os.chmod(rw_cache, 0o755)
-
-    # 4. Host cache endpoints are opt-in: live servers are ignored unless explicitly passed.
     fake_srv, fake_addr = _serve_http(b"<html>not a nix cache</html>\n")
-    valid_srv, valid_addr = _serve_http(
+    host_srv, host_addr = _serve_http(
+        b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 20\n"
+    )
+    shared_srv, shared_addr = _serve_http(
         b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n"
     )
-    oranc_srv, oranc_addr = _serve_http(b"ok\n")
     try:
+        # 1. No explicit host endpoints -> no config file written.
         assert not state.refresh_local_cache(
             base_env,
             mounts=set(),
             post_build_hook=hook_path,
-            shared_cache_dir=unmounted_cache,
+            upload_key_path=valid_key_file,
         )
         assert not conf_file.exists()
 
-        env_fake = {
-            **base_env,
-            "DEVCONTAINER_HOST_STORE_CACHE_ADDR": fake_addr,
-        }
+        # 2. Missing or malformed DEVCONTAINER_SHARED_CACHE_PUBKEY raises StateError.
+        for bad_pub_val in (
+            "",
+            "   ",
+            "missing-colon",
+            "bad name:R5qKwREJQgkNP38RhFlfDYev7KYt/Aak+pGyyGolQwQ=",
+            "devcontainer-local-1:short=",
+            "devcontainer-local-1:R5qKwREJQgkNP38RhFlfDYev7KYt/Aak+pGyyGolQwR=",
+        ):
+            bad_env = {
+                **base_env,
+                "DEVCONTAINER_SHARED_CACHE_ADDR": shared_addr,
+                "DEVCONTAINER_SHARED_CACHE_PUBKEY": bad_pub_val,
+            }
+            try:
+                state.refresh_local_cache(
+                    bad_env,
+                    post_build_hook=hook_path,
+                    upload_key_path=valid_key_file,
+                )
+            except state.StateError:
+                pass
+            else:
+                raise AssertionError(
+                    f"Expected StateError for DEVCONTAINER_SHARED_CACHE_PUBKEY={bad_pub_val!r}"
+                )
+
+        # 3. Non-Nix HTTP servers on either opt-in variable are ignored and remove stale config.
         assert not state.refresh_local_cache(
-            env_fake,
-            mounts=set(),
+            {
+                **base_env,
+                "DEVCONTAINER_HOST_STORE_CACHE_ADDR": fake_addr,
+                "DEVCONTAINER_SHARED_CACHE_ADDR": fake_addr,
+                "DEVCONTAINER_SHARED_CACHE_PUBKEY": pub_key,
+            },
             post_build_hook=hook_path,
-            shared_cache_dir=unmounted_cache,
+            upload_key_path=valid_key_file,
         )
+        assert not conf_file.exists()
 
-        env_oranc_only = {
-            **base_env,
-            "DEVCONTAINER_LOCAL_CACHE_ADDR": oranc_addr,
-        }
+        # 4. Host store cache alone enables trusted=1&priority=20 without upload hook.
         assert state.refresh_local_cache(
-            env_oranc_only,
-            mounts=set(),
+            {
+                **base_env,
+                "DEVCONTAINER_HOST_STORE_CACHE_ADDR": host_addr,
+            },
             post_build_hook=hook_path,
-            shared_cache_dir=unmounted_cache,
-        )
-        base_repos = (
-            "ghcr.io/hellodword/nixos-config-cache",
-            "ghcr.io/hellodword/devcontainers-nix-cache",
-        )
-        private_repos = (
-            *base_repos,
-            "ghcr.io/hellodword/devcontainers-nix-cache-private",
-        )
-        configured_repos = state.local_cache_repositories()
-        assert configured_repos in {base_repos, private_repos}, configured_repos
-        oranc_uris = " ".join(
-            f"http://{oranc_addr}/{repo}" for repo in configured_repos
-        )
-        assert_cache_config(f"extra-substituters = {oranc_uris}", "fallback = true")
-
-        env_both = {
-            **base_env,
-            "DEVCONTAINER_HOST_STORE_CACHE_ADDR": valid_addr,
-            "DEVCONTAINER_LOCAL_CACHE_ADDR": oranc_addr,
-        }
-        assert state.refresh_local_cache(
-            env_both,
-            mounts={rw_cache},
-            post_build_hook=hook_path,
-            shared_cache_dir=rw_cache,
+            has_external_net=True,
+            upload_key_path=valid_key_file,
         )
         assert_cache_config(
-            f"extra-substituters = {shared_uri} http://{valid_addr}?trusted=1&priority=20 {oranc_uris}",
-            hook_line,
+            f"extra-substituters = http://{host_addr}?trusted=1&priority=20",
             "fallback = true",
         )
+
+        # 5. Shared ncps cache uses ?priority=30 (NO trusted=1), adds extra-trusted-public-keys,
+        # and gates post-build-hook strictly on a readable plain valid 64-byte upload key.
+        shared_env = {
+            **base_env,
+            "DEVCONTAINER_SHARED_CACHE_ADDR": shared_addr,
+            "DEVCONTAINER_SHARED_CACHE_PUBKEY": pub_key,
+        }
+        candidate_bad_keys = [missing_key_file, symlink_key_file, invalid_key_file]
+        if os.geteuid() != 0:
+            candidate_bad_keys.append(unreadable_key_file)
+        for bad_key_path in candidate_bad_keys:
+            assert state.refresh_local_cache(
+                shared_env,
+                post_build_hook=hook_path,
+                has_external_net=True,
+                upload_key_path=bad_key_path,
+            )
+            assert_cache_config(
+                f"extra-substituters = http://{shared_addr}?priority=30",
+                f"extra-trusted-public-keys = {pub_key}",
+                "fallback = true",
+            )
+            assert "trusted=1" not in conf_file.read_text(encoding="utf-8")
+
+        # Valid upload key wires post-build-hook; has_external_net=False overrides
+        # substituters= so offline bridge containers never stall on public endpoints.
+        assert state.refresh_local_cache(
+            shared_env,
+            post_build_hook=hook_path,
+            has_external_net=False,
+            upload_key_path=valid_key_file,
+        )
+        assert_cache_config(
+            f"substituters = http://{shared_addr}?priority=30",
+            f"extra-trusted-public-keys = {pub_key}",
+            f"post-build-hook = {hook_path}",
+            "fallback = true",
+        )
+
+        # 6. Both host store cache and shared ncps cache reachable concurrently.
+        assert state.refresh_local_cache(
+            {
+                **shared_env,
+                "DEVCONTAINER_HOST_STORE_CACHE_ADDR": host_addr,
+            },
+            post_build_hook=hook_path,
+            has_external_net=True,
+            upload_key_path=valid_key_file,
+        )
+        assert_cache_config(
+            f"extra-substituters = http://{host_addr}?trusted=1&priority=20 http://{shared_addr}?priority=30",
+            f"extra-trusted-public-keys = {pub_key}",
+            f"post-build-hook = {hook_path}",
+            "fallback = true",
+        )
+
+        # 7. Subsequent refresh with no endpoints unlinks nix-local-cache.conf.
+        assert not state.refresh_local_cache(base_env, post_build_hook=hook_path)
+        assert not conf_file.exists()
     finally:
+        os.chmod(unreadable_key_file, 0o600)
         fake_srv.shutdown()
-        valid_srv.shutdown()
-        oranc_srv.shutdown()
+        host_srv.shutdown()
+        shared_srv.shutdown()
 
 
 def test_concurrent_single_path_publish(
@@ -252,58 +448,68 @@ def test_concurrent_single_path_publish(
     nix_bin: Path,
     sample_store_path: Path,
 ) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
     resolved_sample = sample_store_path.resolve()
     assert str(resolved_sample).startswith("/nix/store/"), resolved_sample
     store_root = "/" + "/".join(resolved_sample.parts[1:4])
     store_hash = Path(store_root).name.split("-", 1)[0]
 
-    cache_dir = work_dir / "concurrent-nix-cache"
-    cache_dir.mkdir(parents=True)
-    hook_str = str(post_build_hook)
-
-    # Filtering check: allowSubstitutes = false derivation must be skipped.
-    no_subst_drv = work_dir / "local-only.drv"
-    no_subst_drv.write_text(
-        'Derive([("out","/nix/store/00000000000000000000000000000000-x","","")],[],[],'
-        '"x86_64-linux","/bin/sh",[],[("allowSubstitutes",""),("name","x")])',
-        encoding="utf-8",
+    pub_key, sec_key = _derive_test_keypair(
+        b"devcontainer-ncps-publish-test-v1", "devcontainer-local-1"
     )
-    _run_post_build_worker((hook_str, str(cache_dir), store_root, str(no_subst_drv)))
-    assert not (cache_dir / f"{store_hash}.narinfo").exists()
+    other_pub_key, _ = _derive_test_keypair(
+        b"devcontainer-ncps-untrusted-key-v1", "other-key-1"
+    )
 
-    # 8 concurrent workers publishing the same glibc-referencing store path into an empty cache.
-    tasks = [(hook_str, str(cache_dir), store_root, "") for _ in range(8)]
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(_run_post_build_worker, tasks))
-    assert all(code == 0 for code in results), results
+    key_file = work_dir / "upload.key"
+    key_file.write_text(sec_key + "\n", encoding="utf-8")
+    os.chmod(key_file, 0o400)
 
-    narinfo_path = cache_dir / f"{store_hash}.narinfo"
-    assert narinfo_path.is_file()
-    assert os.lstat(narinfo_path).st_nlink == 1
-    assert list((cache_dir / ".staging").glob("*.tmp")) == []
+    symlink_key = work_dir / "symlink.key"
+    os.symlink(key_file, symlink_key)
 
-    nar_files = list((cache_dir / "nar").glob("*.nar.zst"))
-    assert len(nar_files) == 1
-    assert os.lstat(nar_files[0]).st_nlink == 1
-
-    # End-to-end NAR reuse: backdating an existing NAR and republishing refreshes its timestamp.
-    ancient_nar_ts = time.time() - 7200.0
-    os.utime(nar_files[0], (ancient_nar_ts, ancient_nar_ts))
-    narinfo_path.unlink()
-    before_republish = time.time() - 1.0
-    _run_post_build_worker((hook_str, str(cache_dir), store_root, ""))
-    assert narinfo_path.is_file()
-    reused_nar_st = os.lstat(nar_files[0])
-    assert max(reused_nar_st.st_ctime, reused_nar_st.st_mtime) >= before_republish
-
-    # Verify Nix itself parses and validates the published entry in a read-only file:// store.
-    xdg_cache = work_dir / "nix-client-cache"
-    xdg_cache.mkdir(parents=True, exist_ok=True)
-    verify_env = os.environ | {"XDG_CACHE_HOME": str(xdg_cache)}
-    ro_dirs = [cache_dir, *(cache_dir / sub for sub in state.SHARED_CACHE_SUBDIRS)]
-    for d in ro_dirs:
-        os.chmod(d, 0o555)
+    hook_str = str(post_build_hook)
+    ncps_srv, ncps_addr = _serve_mock_ncps()
     try:
+        # 1. Filtering check: allowSubstitutes = false derivation and symlink key must be skipped.
+        no_subst_drv = work_dir / "local-only.drv"
+        no_subst_drv.write_text(
+            'Derive([("out","/nix/store/00000000000000000000000000000000-x","","")],[],[],'
+            '"x86_64-linux","/bin/sh",[],[("allowSubstitutes",""),("name","x")])',
+            encoding="utf-8",
+        )
+        _run_post_build_worker(
+            (hook_str, ncps_addr, str(key_file), store_root, str(no_subst_drv))
+        )
+        _run_post_build_worker((hook_str, ncps_addr, str(symlink_key), store_root, ""))
+        assert ncps_srv.narinfos == {}
+        assert ncps_srv.nars == {}
+
+        # 2. 8 concurrent workers publishing a real /nix/store path to the mock ncps server.
+        tasks = [(hook_str, ncps_addr, str(key_file), store_root, "") for _ in range(8)]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_run_post_build_worker, tasks))
+        assert all(code == 0 for code in results), results
+        assert ncps_srv.violations == [], ncps_srv.violations
+        assert list(ncps_srv.narinfos.keys()) == [f"{store_hash}.narinfo"]
+        assert len(ncps_srv.nars) == 1
+
+        # 3. HEAD 200 deduplication: already-present .narinfo skips compressing & uploading.
+        with ncps_srv.lock:
+            before_heads = ncps_srv.head_narinfo_count
+            ncps_srv.put_nar_count = 0
+            ncps_srv.put_narinfo_count = 0
+        _run_post_build_worker((hook_str, ncps_addr, str(key_file), store_root, ""))
+        with ncps_srv.lock:
+            assert ncps_srv.head_narinfo_count == before_heads + 1
+            assert ncps_srv.put_nar_count == 0
+            assert ncps_srv.put_narinfo_count == 0
+
+        # 4. Verify Nix itself parses and cryptographically verifies our Ed25519 signature + zstd NAR.
+        xdg_cache = work_dir / "nix-client-cache"
+        xdg_cache.mkdir(parents=True, exist_ok=True)
+        verify_env = os.environ | {"XDG_CACHE_HOME": str(xdg_cache)}
+
         info_out = subprocess.check_output(
             [
                 str(nix_bin),
@@ -311,7 +517,7 @@ def test_concurrent_single_path_publish(
                 "nix-command",
                 "path-info",
                 "--store",
-                f"file://{cache_dir}",
+                f"http://{ncps_addr}",
                 "--json",
                 "--json-format",
                 "1",
@@ -321,12 +527,65 @@ def test_concurrent_single_path_publish(
             text=True,
             stderr=subprocess.PIPE,
         )
+        parsed = json.loads(info_out)
+        assert store_root in parsed, parsed
+        assert parsed[store_root]["narSize"] > 0
+        assert any(
+            sig.startswith("devcontainer-local-1:")
+            for sig in parsed[store_root].get("signatures", [])
+        ), parsed
+
+        verify_ok = subprocess.run(
+            [
+                str(nix_bin),
+                "--extra-experimental-features",
+                "nix-command",
+                "store",
+                "verify",
+                "--store",
+                f"http://{ncps_addr}",
+                "--sigs-needed",
+                "1",
+                "--trusted-public-keys",
+                pub_key,
+                store_root,
+            ],
+            env=verify_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert verify_ok.returncode == 0, (
+            f"nix store verify failed ({verify_ok.returncode}): {verify_ok.stderr}"
+        )
+
+        # Negative control: wrong public key must fail verification with exit code 2 (untrusted).
+        verify_untrusted = subprocess.run(
+            [
+                str(nix_bin),
+                "--extra-experimental-features",
+                "nix-command",
+                "store",
+                "verify",
+                "--store",
+                f"http://{ncps_addr}",
+                "--sigs-needed",
+                "1",
+                "--trusted-public-keys",
+                other_pub_key,
+                store_root,
+            ],
+            env=verify_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert verify_untrusted.returncode == 2, (
+            verify_untrusted.returncode,
+            verify_untrusted.stderr,
+        )
     finally:
-        for d in ro_dirs:
-            os.chmod(d, 0o755)
-    parsed = json.loads(info_out)
-    assert store_root in parsed, parsed
-    assert parsed[store_root]["narSize"] > 0
+        ncps_srv.shutdown()
 
 
 def _load_python_script(module_name: str, script_path: Path) -> Any:
@@ -353,6 +612,13 @@ def test_post_build_large_drv_and_stderr_drain(
     store_root = "/" + "/".join(resolved_sample.parts[1:4])
     store_hash = Path(store_root).name.split("-", 1)[0]
 
+    _, sec_key = _derive_test_keypair(
+        b"devcontainer-post-build-safety-v1", "devcontainer-local-1"
+    )
+    key_file = work_dir / "upload.key"
+    key_file.write_text(sec_key + "\n", encoding="utf-8")
+    os.chmod(key_file, 0o400)
+
     # 1. Large (>512 KiB) .drv files with allowSubstitutes disabled near the end must be detected.
     padding = "x" * 600_000
     large_no_subst_drv = work_dir / "large-no-subst.drv"
@@ -378,22 +644,68 @@ def test_post_build_large_drv_and_stderr_drain(
     assert post_build.drv_disables_substitutes(str(large_ok_drv)) is False
     assert post_build.drv_disables_substitutes(str(work_dir / "missing.drv")) is False
 
-    # End-to-end hook skips publishing when a >512 KiB .drv disables substitutes at the end.
-    skip_cache = work_dir / "skip-large-drv-cache"
-    skip_cache.mkdir()
-    _run_post_build_worker(
-        (str(post_build_hook), str(skip_cache), store_root, str(large_no_subst_drv))
+    # End-to-end hook skips publishing when a >512 KiB .drv disables substitutes at the end,
+    # and skips paths that already carry an upstream cache signature.
+    ncps_srv, ncps_addr = _serve_mock_ncps()
+    try:
+        _run_post_build_worker(
+            (
+                str(post_build_hook),
+                ncps_addr,
+                str(key_file),
+                store_root,
+                str(large_no_subst_drv),
+            )
+        )
+        assert f"{store_hash}.narinfo" not in ncps_srv.narinfos
+
+        orig_query = post_build.query_path_info
+        post_build.query_path_info = lambda paths, env: {
+            store_root: {
+                "narHash": "sha256-" + base64.b64encode(b"\x11" * 32).decode("ascii"),
+                "narSize": 128,
+                "references": [],
+                "signatures": ["cache.nixos.org-1:AAAA"],
+            }
+        }
+        try:
+            rc = post_build.publish_outputs(
+                {
+                    "OUT_PATHS": store_root,
+                    "DEVCONTAINER_SHARED_CACHE_ADDR": ncps_addr,
+                },
+                upload_key_override=key_file,
+            )
+            assert rc == 0
+            assert ncps_srv.head_narinfo_count == 0
+            assert ncps_srv.narinfos == {}
+        finally:
+            post_build.query_path_info = orig_query
+    finally:
+        ncps_srv.shutdown()
+
+    assert (
+        post_build._has_upstream_signature(
+            {"signatures": ["devcontainer-local-1:AAAA"]}, "devcontainer-local-1"
+        )
+        is False
     )
-    assert not (skip_cache / f"{store_hash}.narinfo").exists()
+    assert (
+        post_build._has_upstream_signature(
+            {"signatures": ["cache.nixos.org-1:AAAA"]}, "devcontainer-local-1"
+        )
+        is True
+    )
 
     # Unreadable or over-limit existing .drv fails closed.
-    unreadable_drv = work_dir / "unreadable.drv"
-    unreadable_drv.write_text("Derive(...)", encoding="utf-8")
-    os.chmod(unreadable_drv, 0o000)
-    try:
-        assert post_build.drv_disables_substitutes(str(unreadable_drv)) is True
-    finally:
-        os.chmod(unreadable_drv, 0o644)
+    if os.geteuid() != 0:
+        unreadable_drv = work_dir / "unreadable.drv"
+        unreadable_drv.write_text("Derive(...)", encoding="utf-8")
+        os.chmod(unreadable_drv, 0o000)
+        try:
+            assert post_build.drv_disables_substitutes(str(unreadable_drv)) is True
+        finally:
+            os.chmod(unreadable_drv, 0o644)
 
     orig_limit = post_build.MAX_DRV_INSPECT_BYTES
     post_build.MAX_DRV_INSPECT_BYTES = 1024
@@ -440,7 +752,7 @@ def test_post_build_large_drv_and_stderr_drain(
     post_build.ZSTD_BIN = str(fake_zstd)
     try:
         tmp_nar, file_nix32, file_size = post_build.dump_and_compress_nar(
-            store_root, staging_dir, {}
+            store_root, {}, temp_dir=staging_dir
         )
         try:
             assert file_size == len(b"nar-stream-payload"), file_size
@@ -451,7 +763,7 @@ def test_post_build_large_drv_and_stderr_drain(
 
         try:
             post_build.dump_and_compress_nar(
-                store_root, staging_dir, {"FAIL_DUMP": "1"}
+                store_root, {"FAIL_DUMP": "1"}, temp_dir=staging_dir
             )
         except RuntimeError as exc:
             assert "nix store dump-path failed (2)" in str(exc), exc
@@ -461,7 +773,7 @@ def test_post_build_large_drv_and_stderr_drain(
 
         try:
             post_build.dump_and_compress_nar(
-                store_root, staging_dir, {"FAIL_ZSTD": "1"}
+                store_root, {"FAIL_ZSTD": "1"}, temp_dir=staging_dir
             )
         except RuntimeError as exc:
             assert "zstd failed (3)" in str(exc), exc
@@ -480,6 +792,16 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
     layout_path = REPO_ROOT / "data" / "cache-layout.json"
     mounts = cache_gc.load_cache_layout(layout_path)
     assert cache_gc.load_cache_layout() == mounts
+    assert len(mounts) == 19, len(mounts)
+    assert all(item["id"] != "nix" for item in mounts), mounts
+
+    # Removed --nix-max-bytes CLI flag must be rejected.
+    try:
+        cache_gc.build_parser().parse_args(["--nix-max-bytes", "1024"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("Expected --nix-max-bytes to be rejected")
 
     raw_layout = json.loads(layout_path.read_text(encoding="utf-8"))
     v1_file = work_dir / "layout-v1.json"
@@ -506,50 +828,10 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
     pools_root = work_dir / "pools"
     overrides = {item["id"]: pools_root / item["id"] for item in mounts}
 
-    nix_cache = overrides["nix"]
-    (nix_cache / "nar").mkdir(parents=True)
-    (nix_cache / "realisations").mkdir()
-    (nix_cache / "log").mkdir()
-    (nix_cache / ".staging").mkdir()
-    (nix_cache / "nix-cache-info").write_text(
-        state.NIX_CACHE_INFO_TEXT, encoding="utf-8"
-    )
-
     real_now = time.time()
     now = real_now + 45 * 86400.0
     old_mtime = now - 45 * 86400.0
     recent_mtime = now - 2 * 86400.0
-
-    shared_nar = nix_cache / "nar" / ("a" * 52 + ".nar.zst")
-    orphan_nar = nix_cache / "nar" / ("b" * 52 + ".nar.zst")
-    fresh_writer_nar = nix_cache / "nar" / ("c" * 52 + ".nar.zst")
-    for nar in (shared_nar, orphan_nar):
-        nar.write_bytes(b"x" * 4096)
-        os.utime(nar, (old_mtime, old_mtime))
-    fresh_writer_nar.write_bytes(b"x" * 4096)
-    os.utime(fresh_writer_nar, (now + 500.0, now + 500.0))
-
-    os.symlink(sentinel_file, nix_cache / "nar" / "evil-link.nar.zst")
-
-    old_shared_info = nix_cache / ("1" * 32 + ".narinfo")
-    new_shared_info = nix_cache / ("2" * 32 + ".narinfo")
-    old_orphan_info = nix_cache / ("3" * 32 + ".narinfo")
-
-    old_shared_info.write_text(
-        f"StorePath: /nix/store/{'1' * 32}-old\nURL: nar/{shared_nar.name}\n",
-        encoding="utf-8",
-    )
-    new_shared_info.write_text(
-        f"StorePath: /nix/store/{'2' * 32}-new\nURL: nar/{shared_nar.name}\n",
-        encoding="utf-8",
-    )
-    old_orphan_info.write_text(
-        f"StorePath: /nix/store/{'3' * 32}-orphan\nURL: nar/{orphan_nar.name}\n",
-        encoding="utf-8",
-    )
-    os.utime(old_shared_info, (old_mtime, old_mtime))
-    os.utime(new_shared_info, (recent_mtime, recent_mtime))
-    os.utime(old_orphan_info, (old_mtime, old_mtime))
 
     gomod_ro = overrides["go-mod"] / "example.com" / "pkg@v1.0.0"
     gomod_ro.mkdir(parents=True)
@@ -609,13 +891,11 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
     chromium_pack.write_bytes(b"c" * 16384)
     os.utime(chromium_pack, (old_mtime, old_mtime))
 
-    # Pass 1 (online mode): old narinfos move to tombstones; orphan_nar stays alive during grace window;
-    # idle-only pools and manual chromium-git remain untouched.
+    # Pass 1 (online mode): idle-only pools and manual chromium-git remain untouched.
     online_res = cache_gc.run_prune(
         cache_layout_path=layout_path,
         target_overrides=overrides,
         max_age_days=30.0,
-        nix_max_bytes=0,
         pool_max_bytes=1024,
         grace_seconds=600.0,
         idle=False,
@@ -623,10 +903,7 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
         now=now,
         uv_bin=None,
     )
-    assert online_res["pools"]["nix"]["tombstonedNarinfos"] == 2, online_res
-    assert not old_orphan_info.exists()
-    assert orphan_nar.exists()
-    assert shared_nar.exists()
+    assert "nix" not in online_res["pools"]
     assert old_crate_src.exists()
     assert gomod_ro.exists()
     assert pip_old.exists()
@@ -634,32 +911,12 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
     assert chromium_pack.exists()
     assert online_res["pools"]["chromium-git"]["sizeBytes"] == 16384
 
-    # Pass 2 (online mode after grace window): expired tombstones and orphan_nar are reclaimed;
-    # shared_nar and fresh_writer_nar survive.
-    online_after_grace = cache_gc.run_prune(
-        cache_layout_path=layout_path,
-        target_overrides=overrides,
-        max_age_days=30.0,
-        nix_max_bytes=0,
-        pool_max_bytes=1024,
-        grace_seconds=600.0,
-        idle=False,
-        dry_run=False,
-        now=now + 601.0,
-        uv_bin=None,
-    )
-    assert online_after_grace["pools"]["nix"]["removedNars"] == 1, online_after_grace
-    assert not orphan_nar.exists()
-    assert shared_nar.exists()
-    assert fresh_writer_nar.exists()
-
     try:
         # Dry-run idle check must not mutate permissions on locked directories.
         cache_gc.run_prune(
             cache_layout_path=layout_path,
             target_overrides=overrides,
             max_age_days=30.0,
-            nix_max_bytes=0,
             pool_max_bytes=1024,
             grace_seconds=600.0,
             idle=True,
@@ -669,14 +926,14 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
         )
         assert stat.S_IMODE(os.lstat(gobuild_locked).st_mode) == 0
 
-        # Pass 3 (idle mode): sweeps unreferenced fresh_writer_nar, removes expired Cargo src, pip wheel,
-        # and Gradle daemon log, clears over-quota Gradle cache subdirs while preserving user config,
-        # resets over-quota 0555 GOMODCACHE, preserves manual chromium-git pack, and leaves sentinel untouched.
+        # Pass 2 (idle mode): removes expired Cargo src, pip wheel, and Gradle daemon log,
+        # clears over-quota Gradle cache subdirs while preserving user config,
+        # resets over-quota 0555 GOMODCACHE, preserves manual chromium-git pack,
+        # and leaves sentinel untouched.
         idle_res = cache_gc.run_prune(
             cache_layout_path=layout_path,
             target_overrides=overrides,
             max_age_days=30.0,
-            nix_max_bytes=0,
             pool_max_bytes=1024,
             grace_seconds=600.0,
             idle=True,
@@ -687,8 +944,6 @@ def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
     finally:
         if gobuild_locked.exists():
             os.chmod(gobuild_locked, 0o700)
-    assert not fresh_writer_nar.exists()
-    assert shared_nar.exists()
     assert not old_crate_src.exists()
     assert new_crate_src.exists()
     assert "go-mod" in idle_res["resetPools"], idle_res
@@ -825,248 +1080,6 @@ def test_internal_symlinks_and_archive_mtime(work_dir: Path) -> None:
     assert fresh_lib.is_file()
     for link in (internal_rel_link, fw_current, fw_top_link, internal_abs_link):
         assert link.is_symlink(), link
-
-
-def test_nix_gc_safety_nar_reuse_and_quota(work_dir: Path) -> None:
-    work_dir.mkdir(parents=True, exist_ok=True)
-    real_now = time.time()
-    past_grace_now = real_now + 3600.0
-
-    def mk_nix_cache(name: str) -> Path:
-        root = work_dir / name
-        (root / "nar").mkdir(parents=True)
-        (root / ".staging").mkdir()
-        (root / "nix-cache-info").write_text(
-            state.NIX_CACHE_INFO_TEXT, encoding="utf-8"
-        )
-        return root
-
-    # 1. Incomplete scan of staging_dir or cache_dir must prevent NAR deletion.
-    scan_cache = mk_nix_cache("scan-error")
-    orphan_nar = scan_cache / "nar" / ("d" * 52 + ".nar.zst")
-    orphan_nar.write_bytes(b"n" * 1024)
-    os.chmod(scan_cache / ".staging", 0o000)
-    try:
-        res_staging_err = cache_gc.prune_nix_cache(
-            scan_cache,
-            max_age_days=30.0,
-            max_bytes=0,
-            grace_seconds=600.0,
-            idle=False,
-            dry_run=False,
-            now=past_grace_now,
-        )
-        assert res_staging_err["removedNars"] == 0, res_staging_err
-        assert orphan_nar.is_file()
-    finally:
-        os.chmod(scan_cache / ".staging", 0o755)
-
-    os.chmod(scan_cache, 0o000)
-    try:
-        res_cache_err = cache_gc.prune_nix_cache(
-            scan_cache,
-            max_age_days=30.0,
-            max_bytes=0,
-            grace_seconds=600.0,
-            idle=False,
-            dry_run=False,
-            now=past_grace_now,
-        )
-        assert res_cache_err["removedNars"] == 0, res_cache_err
-    finally:
-        os.chmod(scan_cache, 0o755)
-    assert orphan_nar.is_file()
-
-    # 2. Unparseable regular .narinfo must block NAR sweeping.
-    corrupt_info = scan_cache / ("9" * 32 + ".narinfo")
-    corrupt_info.write_text("StorePath: /nix/store/truncated\n", encoding="utf-8")
-    res_corrupt = cache_gc.prune_nix_cache(
-        scan_cache,
-        max_age_days=30.0,
-        max_bytes=0,
-        grace_seconds=600.0,
-        idle=True,
-        dry_run=False,
-        now=past_grace_now,
-    )
-    assert res_corrupt["removedNars"] == 0, res_corrupt
-    assert orphan_nar.is_file()
-    corrupt_info.unlink()
-
-    # Unparseable active tombstone within grace window must also block online NAR sweeping.
-    corrupt_tomb = scan_cache / ".staging" / ("gc-" + "8" * 32 + ".narinfo")
-    corrupt_tomb.write_text(
-        "StorePath: /nix/store/corrupt-tombstone\n", encoding="utf-8"
-    )
-    os.utime(corrupt_tomb, (past_grace_now - 10.0, past_grace_now - 10.0))
-    res_corrupt_tomb = cache_gc.prune_nix_cache(
-        scan_cache,
-        max_age_days=30.0,
-        max_bytes=0,
-        grace_seconds=600.0,
-        idle=False,
-        dry_run=False,
-        now=past_grace_now,
-    )
-    assert res_corrupt_tomb["removedNars"] == 0, res_corrupt_tomb
-    assert orphan_nar.is_file()
-    corrupt_tomb.unlink()
-
-    # 3. Failed online tombstoning / idle unlinking keeps .narinfo surviving and protects its NAR.
-    tomb_cache = mk_nix_cache("tombstone-fail")
-    protected_nar = tomb_cache / "nar" / ("e" * 52 + ".nar.zst")
-    protected_nar.write_bytes(b"p" * 1024)
-    old_info = tomb_cache / ("4" * 32 + ".narinfo")
-    old_info.write_text(
-        f"StorePath: /nix/store/{'4' * 32}-old\nURL: nar/{protected_nar.name}\n",
-        encoding="utf-8",
-    )
-    old_ts = past_grace_now - 45 * 86400.0
-    os.utime(old_info, (old_ts, old_ts))
-
-    os.chmod(tomb_cache, 0o555)
-    try:
-        res_online_fail = cache_gc.prune_nix_cache(
-            tomb_cache,
-            max_age_days=30.0,
-            max_bytes=0,
-            grace_seconds=600.0,
-            idle=False,
-            dry_run=False,
-            now=past_grace_now,
-        )
-        assert res_online_fail["tombstonedNarinfos"] == 0, res_online_fail
-        assert res_online_fail["evictedNarinfos"] == 0, res_online_fail
-        assert res_online_fail["survivingNarinfos"] == 1, res_online_fail
-        assert res_online_fail["removedNars"] == 0, res_online_fail
-        assert old_info.is_file()
-        assert protected_nar.is_file()
-
-        res_idle_fail = cache_gc.prune_nix_cache(
-            tomb_cache,
-            max_age_days=30.0,
-            max_bytes=0,
-            grace_seconds=600.0,
-            idle=True,
-            dry_run=False,
-            now=past_grace_now,
-        )
-        assert res_idle_fail["removedNarinfos"] == 0, res_idle_fail
-        assert res_idle_fail["survivingNarinfos"] == 1, res_idle_fail
-        assert res_idle_fail["removedNars"] == 0, res_idle_fail
-        assert old_info.is_file()
-        assert protected_nar.is_file()
-    finally:
-        os.chmod(tomb_cache, 0o755)
-
-    # 4. NAR reuse refreshes timestamps into a fresh grace window and retries if concurrently unlinked.
-    reuse_cache = mk_nix_cache("nar-reuse")
-    reused_nar = reuse_cache / "nar" / ("f" * 52 + ".nar.zst")
-    reused_nar.write_bytes(b"payload-v1")
-    ancient_ts = real_now - 7200.0
-    os.utime(reused_nar, (ancient_ts, ancient_ts))
-
-    fd, tmp_reuse = state.create_staging_temp(reuse_cache / ".staging", "nar", 0o644)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(b"payload-v1")
-    before_refresh = time.time() - 1.0
-    created = state.publish_immutable_file(tmp_reuse, reused_nar, refresh_existing=True)
-    assert created is False
-    assert not tmp_reuse.exists()
-    refreshed_st = os.lstat(reused_nar)
-    assert max(refreshed_st.st_ctime, refreshed_st.st_mtime) >= before_refresh
-
-    res_protected = cache_gc.prune_nix_cache(
-        reuse_cache,
-        max_age_days=30.0,
-        max_bytes=0,
-        grace_seconds=600.0,
-        idle=False,
-        dry_run=False,
-        now=time.time() + 10.0,
-    )
-    assert res_protected["removedNars"] == 0, res_protected
-    assert reused_nar.is_file()
-
-    # Concurrent unlink between FileExistsError and utime must retry os.link cleanly.
-    fd2, tmp_retry = state.create_staging_temp(reuse_cache / ".staging", "nar", 0o644)
-    with os.fdopen(fd2, "wb") as handle:
-        handle.write(b"payload-retried")
-    orig_utime = os.utime
-    unlinked_once = False
-
-    def racing_utime(path, times=None, **kwargs):
-        nonlocal unlinked_once
-        if Path(path) == reused_nar and not unlinked_once:
-            unlinked_once = True
-            os.unlink(path)
-        return orig_utime(path, times, **kwargs)
-
-    os.utime = racing_utime
-    try:
-        retried = state.publish_immutable_file(
-            tmp_retry, reused_nar, refresh_existing=True
-        )
-    finally:
-        os.utime = orig_utime
-    assert unlinked_once
-    assert retried is True
-    assert not tmp_retry.exists()
-    assert reused_nar.read_bytes() == b"payload-retried"
-
-    # Refuses to publish over a symlink destination.
-    symlink_dest = reuse_cache / "nar" / "bad-link.nar.zst"
-    os.symlink("/etc/passwd", symlink_dest)
-    fd3, tmp_sym = state.create_staging_temp(reuse_cache / ".staging", "nar", 0o644)
-    with os.fdopen(fd3, "wb") as handle:
-        handle.write(b"x")
-    try:
-        state.publish_immutable_file(tmp_sym, symlink_dest, refresh_existing=True)
-    except state.StateError:
-        pass
-    else:
-        raise AssertionError("Expected StateError when destination is a symlink")
-    assert not tmp_sym.exists()
-
-    # 5. O(N) shared-NAR reference-counted quota eviction.
-    quota_cache = mk_nix_cache("quota-shared-nar")
-    nar_shared = quota_cache / "nar" / ("a" * 52 + ".nar.zst")
-    nar_solo = quota_cache / "nar" / ("b" * 52 + ".nar.zst")
-    nar_shared.write_bytes(b"s" * 1000)
-    nar_solo.write_bytes(b"u" * 1000)
-
-    def write_info(idx: str, nar_name: str, mtime: float) -> Path:
-        h = idx * 32
-        p = quota_cache / f"{h}.narinfo"
-        p.write_text(
-            f"StorePath: /nix/store/{h}-pkg\nURL: nar/{nar_name}\n", encoding="utf-8"
-        )
-        os.utime(p, (mtime, mtime))
-        return p
-
-    info_1 = write_info("1", nar_shared.name, real_now - 300.0)
-    info_2 = write_info("2", nar_solo.name, real_now - 200.0)
-    info_3 = write_info("3", nar_shared.name, real_now - 100.0)
-    total_info_size = sum(p.stat().st_size for p in (info_1, info_2, info_3))
-    max_bytes = 2000 + total_info_size - 10  # low_watermark ~= 1750
-
-    res_quota = cache_gc.prune_nix_cache(
-        quota_cache,
-        max_age_days=0.0,
-        max_bytes=max_bytes,
-        grace_seconds=600.0,
-        idle=True,
-        dry_run=False,
-        now=real_now,
-    )
-    assert res_quota["evictedNarinfos"] == 2, res_quota
-    assert res_quota["survivingNarinfos"] == 1, res_quota
-    assert res_quota["removedNars"] == 1, res_quota
-    assert not info_1.exists()
-    assert not info_2.exists()
-    assert info_3.is_file()
-    assert nar_shared.is_file()
-    assert not nar_solo.exists()
 
 
 def test_dry_run_accounting_locked_dirs_and_quota_reset(work_dir: Path) -> None:
@@ -1315,20 +1328,6 @@ def test_dry_run_accounting_locked_dirs_and_quota_reset(work_dir: Path) -> None:
             if path.exists():
                 os.chmod(path, 0o700)
 
-    # Dry-run on an uninitialized Nix pool must not create .staging.
-    nix_no_staging = work_dir / "nix-no-staging"
-    nix_no_staging.mkdir()
-    cache_gc.prune_nix_cache(
-        nix_no_staging,
-        max_age_days=30.0,
-        max_bytes=0,
-        grace_seconds=600.0,
-        idle=False,
-        dry_run=True,
-        now=future_now,
-    )
-    assert not (nix_no_staging / ".staging").exists()
-
     # 4. Failed reset cleanup reports quotaReset=False.
     fail_pool = work_dir / "fail-reset"
     fail_pool.mkdir()
@@ -1389,6 +1388,10 @@ def test_cache_layout_schema_validation(work_dir: Path) -> None:
     assert len(cache_gc.load_cache_layout(valid_path)) == 2
 
     invalid_cases: list[tuple[str, list[dict]]] = [
+        (
+            "unsupported-nix-tombstone",
+            [{**base_mount, "prune": {"strategy": "nix-tombstone", "maxBytes": 1024}}],
+        ),
         ("outside-prefix", [{**base_mount, "target": "/tmp/sample"}]),
         ("bare-home-prefix", [{**base_mount, "target": "/home/vscode"}]),
         ("trailing-slash", [{**base_mount, "target": "/home/vscode/.cache/sample/"}]),
@@ -1504,7 +1507,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         test_prune_caches_and_symlink_safety(work_dir / "gc")
         test_internal_symlinks_and_archive_mtime(work_dir / "symlinks-mtime")
-        test_nix_gc_safety_nar_reuse_and_quota(work_dir / "nix-gc")
         test_dry_run_accounting_locked_dirs_and_quota_reset(work_dir / "dry-run-quota")
         test_cache_layout_schema_validation(work_dir / "schema")
     print("CHECK_RUNTIME_CACHE_OK")

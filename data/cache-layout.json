@@ -1,17 +1,6 @@
 {
   "mounts": [
     {
-      "id": "nix",
-      "target": "/var/cache/devcontainer-nix",
-      "env": null,
-      "mode": "0755",
-      "prune": {
-        "strategy": "nix-tombstone",
-        "maxBytes": 34359738368,
-        "maxAgeDays": 30
-      }
-    },
-    {
       "id": "ccache",
       "target": "/home/vscode/.cache/ccache",
       "env": "CCACHE_DIR",

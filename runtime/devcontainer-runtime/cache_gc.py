@@ -14,10 +14,7 @@ import subprocess
 import sys
 import time
 from collections import deque
-from dataclasses import dataclass
 from pathlib import Path
-
-import devcontainer_state as state
 
 DEFAULT_GRACE_SECONDS = 600.0
 MOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -25,7 +22,6 @@ MODE_RE = re.compile(r"^0[0-7]{3}$")
 ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 ALLOWED_TARGET_PREFIXES = ("/home/vscode/", "/var/cache/")
 SUPPORTED_STRATEGIES = {
-    "nix-tombstone",
     "cargo",
     "uv",
     "npm",
@@ -41,15 +37,6 @@ GRADLE_RECLAIMABLE_SUBDIRS = (
     "native",
     ".tmp",
 )
-
-
-@dataclass(frozen=True)
-class NarInfoEntry:
-    path: Path
-    store_hash: str
-    nar_name: str
-    mtime: float
-    info_size: int
 
 
 def default_cache_layout_path() -> Path:
@@ -333,309 +320,6 @@ def _safe_clear_dir_contents(directory: Path, *, dry_run: bool) -> tuple[int, bo
 def safe_clear_dir_contents(directory: Path, *, dry_run: bool) -> int:
     reclaimed, _ = _safe_clear_dir_contents(directory, dry_run=dry_run)
     return reclaimed
-
-
-def _parse_narinfo_file(path: Path, st: os.stat_result) -> NarInfoEntry | None:
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            text = handle.read(65536)
-    except OSError:
-        return None
-    nar_name = ""
-    for raw_line in text.splitlines():
-        if raw_line.startswith("URL:"):
-            url = raw_line.split(":", 1)[1].strip()
-            if url.startswith("nar/") and "/" not in url.removeprefix("nar/"):
-                nar_name = url.removeprefix("nar/")
-            break
-    if not nar_name:
-        return None
-    return NarInfoEntry(
-        path=path,
-        store_hash=path.name.removesuffix(".narinfo"),
-        nar_name=nar_name,
-        mtime=st.st_mtime,
-        info_size=st.st_size,
-    )
-
-
-def prune_nix_cache(
-    cache_dir: Path,
-    *,
-    max_age_days: float,
-    max_bytes: int,
-    grace_seconds: float,
-    idle: bool,
-    dry_run: bool,
-    now: float,
-) -> dict:
-    if not _is_plain_dir(cache_dir):
-        return {"present": False, "strategy": "nix-tombstone", "reclaimedBytes": 0}
-
-    staging_dir = cache_dir / ".staging"
-    nar_dir = cache_dir / "nar"
-    if not dry_run and os.access(cache_dir, os.W_OK | os.X_OK):
-        try:
-            staging_dir.mkdir(mode=0o755, exist_ok=True)
-        except OSError:
-            pass
-
-    stale_tmp_count, stale_tmp_bytes = state.sweep_stale_staging(
-        staging_dir,
-        max_age_seconds=max(grace_seconds, state.STAGING_MAX_AGE_SECONDS),
-        now=now,
-        dry_run=dry_run,
-    )
-
-    nar_files: dict[str, tuple[Path, int, float]] = {}
-    if _is_plain_dir(nar_dir):
-        try:
-            for entry in os.scandir(nar_dir):
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISLNK(st.st_mode):
-                    if not dry_run:
-                        try:
-                            os.unlink(entry.path)
-                        except OSError:
-                            pass
-                    continue
-                if stat.S_ISREG(st.st_mode):
-                    nar_files[entry.name] = (
-                        Path(entry.path),
-                        st.st_size,
-                        max(st.st_ctime, st.st_mtime),
-                    )
-        except OSError:
-            pass
-
-    nar_sweep_safe = True
-    narinfos: list[NarInfoEntry] = []
-    try:
-        cache_entries = list(os.scandir(cache_dir))
-    except OSError:
-        cache_entries = []
-        nar_sweep_safe = False
-
-    for entry in cache_entries:
-        if not entry.name.endswith(".narinfo"):
-            continue
-        try:
-            st = entry.stat(follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            nar_sweep_safe = False
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            if not dry_run:
-                try:
-                    os.unlink(entry.path)
-                except OSError:
-                    pass
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        entry_path = Path(entry.path)
-        parsed = _parse_narinfo_file(entry_path, st)
-        if parsed is not None:
-            narinfos.append(parsed)
-        elif not _path_absent(entry_path):
-            nar_sweep_safe = False
-
-    evicted: list[NarInfoEntry] = []
-    surviving: list[NarInfoEntry] = []
-    age_cutoff = max_age_days * 86400.0
-    for rec in narinfos:
-        if max_age_days > 0 and (now - rec.mtime) > age_cutoff:
-            evicted.append(rec)
-        else:
-            surviving.append(rec)
-
-    if max_bytes > 0 and surviving:
-        low_watermark = int(max_bytes * 0.8)
-        nar_refcounts: dict[str, int] = {}
-        referenced_bytes = 0
-        for item in surviving:
-            referenced_bytes += item.info_size
-            prev_count = nar_refcounts.get(item.nar_name, 0)
-            nar_refcounts[item.nar_name] = prev_count + 1
-            if prev_count == 0 and item.nar_name in nar_files:
-                referenced_bytes += nar_files[item.nar_name][1]
-
-        if referenced_bytes > max_bytes:
-            surviving.sort(key=lambda item: (item.mtime, item.store_hash))
-            keep_from = 0
-            total_surviving = len(surviving)
-            while keep_from < total_surviving and referenced_bytes > low_watermark:
-                rec = surviving[keep_from]
-                keep_from += 1
-                evicted.append(rec)
-                referenced_bytes -= rec.info_size
-                remaining_refs = nar_refcounts[rec.nar_name] - 1
-                nar_refcounts[rec.nar_name] = remaining_refs
-                if remaining_refs == 0 and rec.nar_name in nar_files:
-                    referenced_bytes -= nar_files[rec.nar_name][1]
-            surviving = surviving[keep_from:]
-
-    reclaimed_bytes = stale_tmp_bytes
-    tombstoned_count = 0
-    unlinked_info_count = 0
-    protected_nars: set[str] = set()
-    evicted_succeeded: list[NarInfoEntry] = []
-    failed_evictions: list[NarInfoEntry] = []
-
-    for rec in evicted:
-        if dry_run:
-            if idle:
-                unlinked_info_count += 1
-                reclaimed_bytes += rec.info_size
-            else:
-                tombstoned_count += 1
-            evicted_succeeded.append(rec)
-            continue
-
-        if idle:
-            try:
-                rec.path.unlink()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                failed_evictions.append(rec)
-                continue
-            unlinked_info_count += 1
-            reclaimed_bytes += rec.info_size
-            evicted_succeeded.append(rec)
-        else:
-            if not _is_plain_dir(staging_dir):
-                failed_evictions.append(rec)
-                continue
-            tombstone = staging_dir / f"gc-{rec.store_hash}.narinfo"
-            try:
-                os.replace(rec.path, tombstone)
-            except FileNotFoundError:
-                if not _path_absent(rec.path):
-                    failed_evictions.append(rec)
-                continue
-            except OSError:
-                failed_evictions.append(rec)
-                continue
-            tombstoned_count += 1
-            evicted_succeeded.append(rec)
-            try:
-                os.utime(tombstone, (now, now))
-            except OSError:
-                protected_nars.add(rec.nar_name)
-
-    surviving.extend(failed_evictions)
-    protected_nars.update(rec.nar_name for rec in surviving)
-
-    expired_tombstones = 0
-    staging_entries: list[os.DirEntry] | None = None
-    try:
-        staging_st = os.lstat(staging_dir)
-    except FileNotFoundError:
-        staging_entries = []
-    except OSError:
-        nar_sweep_safe = False
-    else:
-        if stat.S_ISDIR(staging_st.st_mode):
-            try:
-                staging_entries = list(os.scandir(staging_dir))
-            except OSError:
-                nar_sweep_safe = False
-        else:
-            staging_entries = []
-
-    for entry in staging_entries or ():
-        if not (entry.name.startswith("gc-") and entry.name.endswith(".narinfo")):
-            continue
-        try:
-            st = entry.stat(follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            if not idle:
-                nar_sweep_safe = False
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            if not dry_run:
-                try:
-                    os.unlink(entry.path)
-                except OSError:
-                    pass
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        entry_path = Path(entry.path)
-        if not idle and (now - st.st_mtime) < grace_seconds:
-            parsed = _parse_narinfo_file(entry_path, st)
-            if parsed is not None:
-                protected_nars.add(parsed.nar_name)
-            elif not _path_absent(entry_path):
-                nar_sweep_safe = False
-        else:
-            if dry_run:
-                expired_tombstones += 1
-                reclaimed_bytes += st.st_size
-            else:
-                try:
-                    os.unlink(entry.path)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    parsed = _parse_narinfo_file(entry_path, st)
-                    if parsed is not None:
-                        protected_nars.add(parsed.nar_name)
-                    elif not _path_absent(entry_path):
-                        nar_sweep_safe = False
-                else:
-                    expired_tombstones += 1
-                    reclaimed_bytes += st.st_size
-
-    if not idle and dry_run:
-        for rec in evicted_succeeded:
-            protected_nars.add(rec.nar_name)
-
-    removed_nars = 0
-    if nar_sweep_safe:
-        for nar_name, (nar_path, nar_size, nar_ts) in nar_files.items():
-            if nar_name in protected_nars:
-                continue
-            if not idle and (now - nar_ts) < grace_seconds:
-                continue
-            if not dry_run:
-                if not idle:
-                    try:
-                        fresh_st = os.lstat(nar_path)
-                    except OSError:
-                        continue
-                    if not stat.S_ISREG(fresh_st.st_mode):
-                        continue
-                    if (
-                        now - max(fresh_st.st_ctime, fresh_st.st_mtime)
-                    ) < grace_seconds:
-                        continue
-                try:
-                    nar_path.unlink()
-                except OSError:
-                    continue
-            removed_nars += 1
-            reclaimed_bytes += nar_size
-
-    return {
-        "present": True,
-        "strategy": "nix-tombstone",
-        "evictedNarinfos": len(evicted_succeeded),
-        "tombstonedNarinfos": tombstoned_count,
-        "removedNarinfos": unlinked_info_count + expired_tombstones,
-        "removedNars": removed_nars,
-        "removedStaleTemps": stale_tmp_count,
-        "survivingNarinfos": len(surviving),
-        "reclaimedBytes": reclaimed_bytes,
-    }
 
 
 _AUTO_UV_BIN = object()
@@ -1293,7 +977,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override target directory path for a specific cache pool ID",
     )
     parser.add_argument("--max-age-days", type=float, default=None)
-    parser.add_argument("--nix-max-bytes", type=int, default=None)
     parser.add_argument("--pool-max-bytes", type=int, default=None)
     parser.add_argument("--grace-seconds", type=float, default=DEFAULT_GRACE_SECONDS)
     parser.add_argument(
@@ -1314,7 +997,6 @@ def run_prune(
     cache_layout_path: Path | None = None,
     target_overrides: dict[str, Path] | None = None,
     max_age_days: float | None = None,
-    nix_max_bytes: int | None = None,
     pool_max_bytes: int | None = None,
     grace_seconds: float = DEFAULT_GRACE_SECONDS,
     idle: bool = False,
@@ -1322,6 +1004,7 @@ def run_prune(
     now: float | None = None,
     uv_bin: str | None | object = _AUTO_UV_BIN,
 ) -> dict:
+    del grace_seconds
     current = time.time() if now is None else now
     mounts = load_cache_layout(cache_layout_path)
     overrides = target_overrides or {}
@@ -1342,18 +1025,7 @@ def run_prune(
         raw_max_bytes = prune_spec.get("maxBytes")
         default_bytes = int(raw_max_bytes) if raw_max_bytes is not None else 0
 
-        if strategy == "nix-tombstone":
-            entry_max_bytes = default_bytes if nix_max_bytes is None else nix_max_bytes
-            report = prune_nix_cache(
-                target_dir,
-                max_age_days=entry_age,
-                max_bytes=entry_max_bytes,
-                grace_seconds=grace_seconds,
-                idle=idle,
-                dry_run=dry_run,
-                now=current,
-            )
-        elif strategy == "cargo":
+        if strategy == "cargo":
             entry_max_bytes = (
                 default_bytes if pool_max_bytes is None else pool_max_bytes
             )
@@ -1445,7 +1117,6 @@ def run_cli(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
     for val in (
         args.max_age_days,
-        args.nix_max_bytes,
         args.pool_max_bytes,
         args.grace_seconds,
     ):
@@ -1460,7 +1131,6 @@ def run_cli(argv: list[str]) -> int:
         cache_layout_path=args.cache_layout,
         target_overrides=dict(args.target_override),
         max_age_days=args.max_age_days,
-        nix_max_bytes=args.nix_max_bytes,
         pool_max_bytes=args.pool_max_bytes,
         grace_seconds=args.grace_seconds,
         idle=args.idle,
