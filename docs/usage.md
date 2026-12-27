@@ -46,7 +46,7 @@ The image uses `/usr/bin/devcontainer-entrypoint` with default command `["/bin/b
 - One-shot command passthrough: `docker run --rm ghcr.io/hellodword/devcontainers-dev:latest nix --version`
 - Background daemon with clean `SIGTERM` handling via `tini -g`: `docker run -d ghcr.io/hellodword/devcontainers-dev:latest sleep infinity`
 
-At startup, `devcontainer-entrypoint` verifies that the process effective `uid:gid` matches the `vscode` entry in `/etc/passwd`. Starting the container as `root` (`--user 0`) or with an unmapped runtime `--user <uid>:<gid>` fails immediately with exit code `126`. The entrypoint never performs runtime recursive `chown` traversal.
+At startup, `devcontainer-entrypoint` verifies that the process effective `uid:gid` matches the `vscode` entry in `/etc/passwd`, then holds an exclusive `flock` readiness lock (`~/.local/state/devcontainer/.init.lock`) across initial runtime setup before releasing the lock and `exec`ing `tini` or the target command. Starting the container as `root` (`--user 0`) or with an unmapped runtime `--user <uid>:<gid>` fails immediately with exit code `126`. The entrypoint never performs runtime recursive `chown` traversal.
 
 ## Non-Default Host UID/GID Thin Derivation
 
@@ -76,7 +76,7 @@ Pair it with `.devcontainer/devcontainer.json`:
 }
 ```
 
-`devcontainer-set-user-id` updates `/etc/passwd` and `/etc/group`, migrates ownership of `/home/vscode`, `/var/lib/devcontainer`, `/var/cache/devcontainer-nix`, `/run/user/<uid>`, and `/nix/var/nix`, preserves the base image's `org.opencontainers.image.revision` label on derived containers (`docker inspect <container> --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'`), and leaves `/nix/store` package files untouched in lower layers so builds complete in seconds without layer duplication.
+`devcontainer-set-user-id` updates `/etc/passwd` and `/etc/group`, migrates ownership of `/home/vscode`, `/var/lib/devcontainer`, `/run/user/<uid>`, and `/nix/var/nix`, preserves the base image's `org.opencontainers.image.revision` label on derived containers (`docker inspect <container> --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'`), and leaves `/nix/store` package files untouched in lower layers so builds complete in seconds without layer duplication.
 
 Automated tooling can compute a deterministic local tag key from the base manifest digest and target IDs:
 

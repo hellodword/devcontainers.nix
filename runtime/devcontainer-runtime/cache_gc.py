@@ -346,6 +346,13 @@ def prune_uv_cache(
 ) -> dict:
     if not _is_plain_dir(uv_dir):
         return {"present": False, "strategy": "uv", "reclaimedBytes": 0}
+    if not idle:
+        return {
+            "present": True,
+            "strategy": "uv",
+            "skipped": "active_containers",
+            "reclaimedBytes": 0,
+        }
     before = tree_bytes(uv_dir, dry_run=dry_run)
     ran_uv_prune = False
     resolved_uv = _find_uv_binary() if uv_bin is _AUTO_UV_BIN else uv_bin
@@ -374,7 +381,7 @@ def prune_uv_cache(
     after = tree_bytes(uv_dir, dry_run=dry_run)
     reclaimed = max(0, before - after)
     reset = False
-    if idle and max_bytes > 0 and after > max_bytes:
+    if max_bytes > 0 and after > max_bytes:
         reset_reclaimed, reset_ok = _safe_clear_dir_contents(uv_dir, dry_run=dry_run)
         reclaimed += reset_reclaimed
         reset = True if dry_run else reset_ok
@@ -478,15 +485,20 @@ def _is_valid_internal_symlink(
 
 
 def prune_expired_files(
-    directory: Path, *, max_age_days: float, dry_run: bool, now: float
+    directory: Path,
+    *,
+    max_age_days: float,
+    dry_run: bool,
+    now: float,
+    min_age_seconds: float = 0.0,
 ) -> int:
-    if not _is_plain_dir(directory) or max_age_days <= 0:
+    if not _is_plain_dir(directory) or (max_age_days <= 0 and min_age_seconds <= 0):
         return 0
     try:
         root_real = directory.resolve(strict=True)
     except OSError:
         return 0
-    cutoff = max_age_days * 86400.0
+    cutoff = max(max_age_days * 86400.0, min_age_seconds)
     reclaimed = 0
     symlinks: list[Path] = []
     subdirs_postorder: list[Path] = []
@@ -727,11 +739,16 @@ def prune_npm_cache(
     idle: bool,
     dry_run: bool,
     now: float,
+    grace_seconds: float = DEFAULT_GRACE_SECONDS,
 ) -> dict:
     if not _is_plain_dir(npm_dir):
         return {"present": False, "strategy": "npm", "reclaimedBytes": 0}
     age_reclaimed = prune_expired_files(
-        npm_dir / "_logs", max_age_days=max_age_days, dry_run=dry_run, now=now
+        npm_dir / "_logs",
+        max_age_days=max_age_days,
+        dry_run=dry_run,
+        now=now,
+        min_age_seconds=0.0 if idle else grace_seconds,
     )
     reclaimed = age_reclaimed
     reset = False
@@ -1004,7 +1021,6 @@ def run_prune(
     now: float | None = None,
     uv_bin: str | None | object = _AUTO_UV_BIN,
 ) -> dict:
-    del grace_seconds
     current = time.time() if now is None else now
     mounts = load_cache_layout(cache_layout_path)
     overrides = target_overrides or {}
@@ -1059,6 +1075,7 @@ def run_prune(
                 idle=idle,
                 dry_run=dry_run,
                 now=current,
+                grace_seconds=grace_seconds,
             )
         elif strategy == "gradle":
             entry_max_bytes = (

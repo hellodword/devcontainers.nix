@@ -11,6 +11,7 @@ import stat
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 DEFAULT_UPLOAD_KEY_PATH = Path("/run/devcontainer-nix-upload.key")
@@ -359,6 +360,81 @@ def ensure_timezone(root: Path, mounts: set[Path], environ: dict[str, str]) -> N
         _atomic_write_text(timezone_target, desired_tz)
 
 
+def init_state_dir(environ: dict[str, str]) -> Path:
+    home = Path(environ.get("HOME") or "/home/vscode")
+    return Path(environ.get("XDG_STATE_HOME") or home / ".local/state") / "devcontainer"
+
+
+@contextmanager
+def init_lock(environ: dict[str, str], *, exclusive: bool = True):
+    state_dir = init_state_dir(environ)
+    state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd = os.open(
+        state_dir / ".init.lock",
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise StateError("initialization lock must be a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def pid1_boot_token(pid1_stat_path: Path = Path("/proc/1/stat")) -> str | None:
+    try:
+        # Field 22 is starttime. The parenthesized comm in field 2 may contain ')'.
+        fields = pid1_stat_path.read_bytes().rsplit(b")", 1)[1].split()
+        return fields[19].decode("ascii")
+    except (OSError, IndexError):
+        return None
+
+
+def pid1_is_entrypoint(pid1_cmdline_path: Path = Path("/proc/1/cmdline")) -> bool:
+    try:
+        argv = pid1_cmdline_path.read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return any(os.path.basename(arg) == b"devcontainer-entrypoint" for arg in argv)
+
+
+def mark_init_ready(
+    environ: dict[str, str], *, pid1_stat_path: Path = Path("/proc/1/stat")
+) -> None:
+    token = pid1_boot_token(pid1_stat_path) or "ready"
+    _atomic_write_text(init_state_dir(environ) / ".init.ready", token + "\n")
+
+
+def wait_for_init_ready(
+    environ: dict[str, str],
+    *,
+    pid1_cmdline_path: Path = Path("/proc/1/cmdline"),
+    pid1_stat_path: Path = Path("/proc/1/stat"),
+    timeout: float = 30.0,
+) -> None:
+    ready = init_state_dir(environ) / ".init.ready"
+    deadline = time.monotonic() + timeout
+    while True:
+        with init_lock(environ, exclusive=False):
+            if not pid1_is_entrypoint(pid1_cmdline_path):
+                return
+            token = pid1_boot_token(pid1_stat_path)
+            if (
+                token is not None
+                and _is_plain_file(ready)
+                and ready.read_bytes().strip() == token.encode("ascii")
+            ):
+                return
+        # PID 1 may still be about to take the exclusive lock.
+        if time.monotonic() >= deadline:
+            raise StateError(
+                "timed out waiting for devcontainer-entrypoint initialization"
+            )
+        time.sleep(0.01)
+
+
 def ensure_xdg(environ: dict[str, str], runtime_dir: str | None = None) -> None:
     home = environ.get("HOME", "")
     for name, suffix in {
@@ -371,9 +447,9 @@ def ensure_xdg(environ: dict[str, str], runtime_dir: str | None = None) -> None:
         if not value or not Path(value).is_absolute():
             raise StateError(f"{name} must be an absolute path (or HOME must be set)")
         Path(value).mkdir(parents=True, exist_ok=True)
-    state_home = environ.get("XDG_STATE_HOME") or str(Path(home) / ".local/state")
-    (Path(state_home) / "bash").mkdir(mode=0o700, exist_ok=True)
-    (Path(state_home) / "devcontainer").mkdir(mode=0o755, exist_ok=True)
+    state_dir = init_state_dir(environ)
+    (state_dir.parent / "bash").mkdir(mode=0o700, exist_ok=True)
+    state_dir.mkdir(mode=0o755, exist_ok=True)
     if runtime_dir is not None:
         path = Path(runtime_dir)
         if not path.is_absolute() or ".." in path.parts:
@@ -527,10 +603,7 @@ def refresh_local_cache(
     upload_key_path: Path | str | None = None,
 ) -> bool:
     del mounts
-    home = environ.get("HOME") or "/home/vscode"
-    state_home = Path(environ.get("XDG_STATE_HOME") or (Path(home) / ".local/state"))
-    state_dir = state_home / "devcontainer"
-    conf_path = state_dir / "nix-local-cache.conf"
+    conf_path = init_state_dir(environ) / "nix-local-cache.conf"
 
     raw_host_addr = environ.get("DEVCONTAINER_HOST_STORE_CACHE_ADDR", "").strip()
     host_store_target = (

@@ -57,7 +57,10 @@ def main(argv: list[str]) -> int:
     if Path(sys.argv[0]).name == "devcontainer-runtime":
         if argv == ["refresh-local-cache"]:
             try:
-                state.refresh_local_cache(os.environ, post_build_hook=POST_BUILD_HOOK)
+                with state.init_lock(os.environ, exclusive=True):
+                    state.refresh_local_cache(
+                        os.environ, post_build_hook=POST_BUILD_HOOK
+                    )
             except (state.StateError, OSError) as exc:
                 print(f"devcontainer-runtime: {exc}", file=sys.stderr)
                 return 1
@@ -103,19 +106,21 @@ def main(argv: list[str]) -> int:
             runtime_dir = current_runtime_dir
         os.environ["XDG_RUNTIME_DIR"] = runtime_dir
 
-        state.ensure_xdg(os.environ, runtime_dir)
-        state.ensure_machine_id(root, mounts)
-        state.ensure_timezone(root, mounts, os.environ)
-        state.refresh_local_cache(
-            os.environ, mounts=mounts, post_build_hook=POST_BUILD_HOOK
-        )
-        refresh_gui_env(runtime_dir)
-
         target = argv if argv else ["@bash@"]
         if os.getpid() == 1:
             command = ["@tini@", "-g", "--", *target]
         else:
             command = list(target)
+
+        state.ensure_xdg(os.environ, runtime_dir)
+        with state.init_lock(os.environ, exclusive=True):
+            state.ensure_machine_id(root, mounts)
+            state.ensure_timezone(root, mounts, os.environ)
+            state.refresh_local_cache(
+                os.environ, mounts=mounts, post_build_hook=POST_BUILD_HOOK
+            )
+            refresh_gui_env(runtime_dir)
+            state.mark_init_ready(os.environ)
         os.execvp(command[0], command)
     except state.StateError as exc:
         print(f"devcontainer-entrypoint: {exc}", file=sys.stderr)

@@ -56,9 +56,7 @@ def projection_targets(raw_targets: list[str]) -> list[Path]:
 
 
 def tasks_state_dir() -> Path:
-    home = home_dir()
-    state_home = Path(os.environ.get("XDG_STATE_HOME") or (home / ".local" / "state"))
-    return state_home / "devcontainer" / "tasks"
+    return state.init_state_dir(os.environ) / "tasks"
 
 
 @contextmanager
@@ -166,7 +164,8 @@ def run_post_create() -> int:
 
 def run_post_start() -> int:
     subprocess.run([GUI_ENV_BIN, "refresh"], check=True)
-    state.refresh_local_cache(os.environ, post_build_hook=POST_BUILD_HOOK)
+    with state.init_lock(os.environ, exclusive=True):
+        state.refresh_local_cache(os.environ, post_build_hook=POST_BUILD_HOOK)
     write_status("postStart", "done")
     return 0
 
@@ -180,6 +179,7 @@ def main(argv: list[str]) -> int:
         phase = argv[1]
         try:
             state.ensure_xdg(os.environ)
+            state.wait_for_init_ready(os.environ)
         except (state.StateError, OSError) as exc:
             print(f"devcontainer-task-runner: {exc}", file=sys.stderr)
             return 1

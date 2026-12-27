@@ -252,6 +252,64 @@ def _run_post_build_worker(args: tuple[str, str, str, str, str]) -> int:
     return res.returncode
 
 
+def test_init_readiness(work_dir: Path) -> None:
+    work_dir.mkdir(parents=True)
+    environ = {"XDG_STATE_HOME": str(work_dir / "state")}
+    ready = work_dir / "state/devcontainer/.init.ready"
+    cmdline = work_dir / "cmdline"
+    pid_stat = work_dir / "stat"
+    cmdline.write_bytes(b"/usr/bin/devcontainer-entrypoint\x00/bin/bash\x00")
+    prefix = "1 (devcontainer (init)) S " + "0 " * 18
+    pid_stat.write_text(prefix + "12345 0\n", encoding="ascii")
+    started = threading.Event()
+    finished = threading.Event()
+
+    def wait_for_ready(timeout: float = 5.0) -> None:
+        started.set()
+        state.wait_for_init_ready(
+            environ,
+            pid1_cmdline_path=cmdline,
+            pid1_stat_path=pid_stat,
+            timeout=timeout,
+        )
+        finished.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Even a matching token cannot let a reader past the exclusive lock.
+        with state.init_lock(environ, exclusive=True):
+            waiter = pool.submit(wait_for_ready)
+            assert started.wait(timeout=5)
+            state.mark_init_ready(environ, pid1_stat_path=pid_stat)
+            assert ready.read_bytes() == b"12345\n"
+            assert not finished.wait(timeout=0.1)
+        waiter.result(timeout=5)
+
+        # A new PID 1 has started but has not acquired the lock yet.
+        pid_stat.write_text(prefix + "67890 0\n", encoding="ascii")
+        started.clear()
+        finished.clear()
+        waiter = pool.submit(wait_for_ready)
+        assert started.wait(timeout=5)
+        assert not finished.wait(timeout=0.1)
+        with state.init_lock(environ, exclusive=True):
+            state.mark_init_ready(environ, pid1_stat_path=pid_stat)
+            assert ready.read_bytes() == b"67890\n"
+        waiter.result(timeout=5)
+
+    ready.unlink()
+    try:
+        wait_for_ready(timeout=0.01)
+    except state.StateError as exc:
+        assert (
+            str(exc) == "timed out waiting for devcontainer-entrypoint initialization"
+        )
+    else:
+        raise AssertionError("Missing readiness marker must time out during startup")
+
+    cmdline.write_bytes(b"/sbin/tini\x00")
+    wait_for_ready(timeout=0.0)
+
+
 def test_discovery_and_probes(work_dir: Path) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
     home = work_dir / "home"
@@ -785,6 +843,95 @@ def test_post_build_large_drv_and_stderr_drain(
     finally:
         post_build.NIX_BIN = orig_nix_bin
         post_build.ZSTD_BIN = orig_zstd_bin
+
+
+def test_uv_cache_requires_idle(work_dir: Path) -> None:
+    uv_dir = work_dir / "cache"
+    uv_dir.mkdir(parents=True)
+    entry = uv_dir / "artifact"
+    entry.write_bytes(b"cached")
+    uv = work_dir / "uv"
+    args = work_dir / "uv.args"
+    uv.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "Path(__file__).with_suffix('.args').write_text('\\n'.join(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    online = cache_gc.prune_uv_cache(
+        uv_dir, max_bytes=1, idle=False, dry_run=False, uv_bin=str(uv)
+    )
+    assert online["skipped"] == "active_containers", online
+    assert online["reclaimedBytes"] == 0, online
+    assert not args.exists()
+    assert entry.read_bytes() == b"cached"
+
+    idle = cache_gc.prune_uv_cache(
+        uv_dir, max_bytes=1, idle=True, dry_run=False, uv_bin=str(uv)
+    )
+    assert idle["uvPruneExecuted"] is True, idle
+    assert args.read_text(encoding="utf-8").splitlines() == [
+        "cache",
+        "prune",
+        "--ci",
+        "--no-config",
+        "--offline",
+        "--quiet",
+        "--cache-dir",
+        str(uv_dir),
+    ]
+    assert idle["quotaReset"] is True, idle
+    assert not entry.exists()
+
+
+def test_online_npm_grace(work_dir: Path) -> None:
+    npm_dir = work_dir / "npm"
+    logs = npm_dir / "_logs"
+    logs.mkdir(parents=True)
+    recent = logs / "recent.log"
+    stale = logs / "stale.log"
+    recent.write_bytes(b"recent")
+    stale.write_bytes(b"stale")
+    blob = npm_dir / "_cacache" / "blob"
+    blob.parent.mkdir()
+    blob.write_bytes(b"over quota")
+
+    # GC considers both ctime and mtime, so advance the clock past stale's ctime.
+    now = time.time() + 1200.0
+    os.utime(recent, (now - 60.0, now - 60.0))
+    online = cache_gc.prune_npm_cache(
+        npm_dir,
+        max_age_days=0.0,
+        grace_seconds=600.0,
+        max_bytes=1,
+        idle=False,
+        dry_run=False,
+        now=now,
+    )
+    assert online["quotaReset"] is False, online
+    assert online["reclaimedBytes"] == len(b"stale"), online
+    assert not stale.exists()
+    assert recent.read_bytes() == b"recent"
+    assert blob.read_bytes() == b"over quota"
+
+    # A non-default grace period must reach npm through the pool dispatcher.
+    layout_path = REPO_ROOT / "data/cache-layout.json"
+    mounts = cache_gc.load_cache_layout(layout_path)
+    summary = cache_gc.run_prune(
+        cache_layout_path=layout_path,
+        target_overrides={item["id"]: work_dir / item["id"] for item in mounts},
+        max_age_days=0.0,
+        grace_seconds=30.0,
+        pool_max_bytes=1,
+        idle=False,
+        now=now,
+    )
+    assert summary["pools"]["npm"]["reclaimedBytes"] == len(b"recent"), summary
+    assert not recent.exists()
+    assert blob.read_bytes() == b"over quota"
 
 
 def test_prune_caches_and_symlink_safety(work_dir: Path) -> None:
@@ -1493,6 +1640,7 @@ def main(argv: list[str] | None = None) -> int:
     state = _state
     with tempfile.TemporaryDirectory(prefix="devcontainers-runtime-cache-") as tmp:
         work_dir = Path(tmp)
+        test_init_readiness(work_dir / "init")
         test_discovery_and_probes(work_dir / "discovery")
         test_concurrent_single_path_publish(
             work_dir / "publish",
@@ -1505,6 +1653,8 @@ def main(argv: list[str] | None = None) -> int:
             post_build_hook=args.post_build_hook.resolve(),
             sample_store_path=args.sample_store_path,
         )
+        test_uv_cache_requires_idle(work_dir / "uv")
+        test_online_npm_grace(work_dir / "npm")
         test_prune_caches_and_symlink_safety(work_dir / "gc")
         test_internal_symlinks_and_archive_mtime(work_dir / "symlinks-mtime")
         test_dry_run_accounting_locked_dirs_and_quota_reset(work_dir / "dry-run-quota")

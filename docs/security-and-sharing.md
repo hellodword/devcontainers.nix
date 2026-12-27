@@ -5,7 +5,7 @@
 `devcontainers.nix` targets high-autonomy coding workflows where processes inside the container compile arbitrary project code, execute build scripts, install user-scoped packages, and run tests:
 
 1. **The container interior is untrusted.** Standard unprivileged Docker containers run without nested user or mount namespaces. The image sets `sandbox = false`, so Nix builds run directly in the container with the same `vscode` permissions (`1000:1000`) as coding agents.
-2. **Shared writable mounts merge inter-container trust**: Mounting shared writable toolchain pools (`CARGO_HOME` including `$CARGO_HOME/bin` on `PATH`, `GRADLE_USER_HOME`, `CCACHE_DIR`), shared host coding-agent directories, or the shared `trusted=1` local Nix binary cache (`/var/cache/devcontainer-nix`) places concurrent containers in one single-user workstation trust domain.
+2. **Shared writable mounts merge inter-container trust**: Mounting shared writable toolchain pools (`CARGO_HOME` including `$CARGO_HOME/bin` on `PATH`, `GRADLE_USER_HOME`, `CCACHE_DIR`), shared host coding-agent directories, or the local `ncps` upload signing key (`/run/devcontainer-nix-upload.key:ro`) places concurrent containers in one single-user workstation trust domain.
 3. **The host OS is the hard security boundary**: Compromised processes inside a container must not read unauthorized host files, invoke host control planes, or achieve **boomerang execution**—writing files into a mounted directory that a host process later parses, sources, or executes.
 
 Evaluate every writable bind mount with a single question: **does any process running directly on the host parse, source, or execute files from this path?**
@@ -54,7 +54,7 @@ Run sandbox-dependent checks in a guest prepared for the browser. If a project e
 
 ### Nix and KVM
 
-Run `nix build --no-link .#oci` with the [single-user configuration](gui-and-cache.md#four-tier-nix-cache-architecture). Check `nix config show sandbox` if a build fails while creating a nested namespace. Forcing sandboxing inside a restricted container can fail before the builder starts. Use a sandbox-capable builder when that isolation is required.
+Run `nix build --no-link .#oci` with the [single-user configuration](gui-and-cache.md#three-tier-nix-cache-architecture). Check `nix config show sandbox` if a build fails while creating a nested namespace. Forcing sandboxing inside a restricted container can fail before the builder starts. Use a sandbox-capable builder when that isolation is required.
 
 Local VM tests need a usable `/dev/kvm` on the machine running QEMU. Check read and write access there. Without local KVM, run `nix run .#verify -- --skip-vms` locally and submit the locked `vm-containers` and `vm-editor` checks to a KVM executor through VM Test MCP. Both tests require acceleration and each configures 4 vCPUs, 8 GiB RAM and a 16 GiB disk. Allow additional space for the Nix store and test outputs.
 
@@ -90,21 +90,20 @@ All target directories and their `/home/vscode/...` intermediate parent director
 
 ### Shared Cache Pools and Concurrency Boundaries
 
-Nix verifies signatures for public caches and the `oranc` proxy (`require-sigs = true`). It explicitly trusts the mounted Nix cache and the optional host store exporter (`trusted=1`). With `fallback = true` in the runtime cache configuration, a failed substitute download can trigger a local build as `vscode`.
+Nix verifies signatures for public caches and the shared `ncps` binary cache (`require-sigs = true`), and trusts the optional host `/nix/store` exporter (`trusted=1`) when explicitly configured. With `fallback = true` in the runtime cache configuration, a failed substitute download can trigger a local build as `vscode`.
 
-Each entry in `data/cache-layout.json` maps `~/.local/state/devcontainers/cache/<id>` on the host to `target` inside the container:
+Each of the 19 entries in `data/cache-layout.json` maps `~/.local/state/devcontainers/cache/<id>` on the host to `target` inside the container:
 
 | Pool ID            | Container Path (`target`)              | Environment Variable         | Concurrency & Reclamation Notes                                                                                        |
 | ------------------ | -------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `nix`              | `/var/cache/devcontainer-nix`          | _(fixed mount path)_         | Lock-free `O_EXCL` + `os.link` (`runc` & `runsc` safe); two-phase tombstone GC (`30d` / `32 GiB`, `600s` grace)        |
 | `ccache`           | `/home/vscode/.cache/ccache`           | `CCACHE_DIR`                 | Atomic rename sharded CAS (`CCACHE_MAXSIZE=20G` self-managed LRU; `100 GiB` idle ceiling)                              |
 | `cargo`            | `/home/vscode/.local/share/cargo`      | `CARGO_HOME`                 | Serialized via `.package-cache` `flock`; `--idle` sweeps `>30d` unpacked trees and trims `registry/cache > 20 GiB`     |
 | `go-build`         | `/home/vscode/.cache/go-build`         | `GOCACHE`                    | `fcntl`-locked ActionID cache; Go self-trims `>5d` entries (`20 GiB` idle reset)                                       |
 | `go-mod`           | `/home/vscode/.cache/go/pkg/mod`       | `GOMODCACHE`                 | Per-module `.lock` + `0555` trees; `--idle > 20 GiB` safely unlocks and clears                                         |
-| `uv`               | `/home/vscode/.cache/uv`               | `UV_CACHE_DIR`               | Multi-process safe (`UV_LINK_MODE=copy`); runs `uv cache prune --ci --no-config --offline` + `20 GiB` idle reset       |
+| `uv`               | `/home/vscode/.cache/uv`               | `UV_CACHE_DIR`               | Multi-process safe (`UV_LINK_MODE=copy`); `--idle` runs `uv cache prune --ci --no-config --offline` + `20 GiB` reset   |
 | `pip`              | `/home/vscode/.cache/pip`              | `PIP_CACHE_DIR`              | HTTP/wheel cache; `--idle` removes `>30d` files + `20 GiB` reset                                                       |
 | `pnpm-store`       | `/home/vscode/.cache/pnpm/store`       | `PNPM_CONFIG_STORE_DIR`      | CAS (`PNPM_CONFIG_PACKAGE_IMPORT_METHOD=copy`); `20 GiB` idle reset (never run `pnpm store prune` in `copy` mode)      |
-| `npm`              | `/home/vscode/.cache/npm`              | `NPM_CONFIG_CACHE`           | `cacache` atomic writes; cleans `>30d` `_logs` online + `20 GiB` idle reset                                            |
+| `npm`              | `/home/vscode/.cache/npm`              | `NPM_CONFIG_CACHE`           | `cacache` atomic writes; cleans `>30d` `_logs` online (`600s` grace floor) + `20 GiB` idle reset                       |
 | `yarn`             | `/home/vscode/.cache/yarn`             | `YARN_CACHE_FOLDER`          | Archive cache; `20 GiB` idle reset                                                                                     |
 | `node-gyp`         | `/home/vscode/.cache/node-gyp`         | _(native `$XDG_CACHE_HOME`)_ | Node/Electron C++ header tarballs; `--idle` cleans `>60d` files + `5 GiB` reset                                        |
 | `pub`              | `/home/vscode/.cache/pub`              | `PUB_CACHE`                  | Dart / Flutter package cache; `20 GiB` idle reset                                                                      |
@@ -121,7 +120,7 @@ Each entry in `data/cache-layout.json` maps `~/.local/state/devcontainers/cache/
 
 ### Advisory File Locks: `runc` vs `gVisor` (`runsc`)
 
-Under `runc`, `flock(2)` and `fcntl` record locks operate on shared host kernel inodes and synchronize concurrent containers. Under `gVisor` (`--runtime=runsc`), advisory file locks remain local to each sandbox's Sentry kernel; mount language caches `:ro` when fanning out parallel `runsc` workers, while `/var/cache/devcontainer-nix` (`O_CREAT | O_EXCL` + `os.link`) remains race-free across concurrent `runc` and `runsc` writers.
+Under `runc`, `flock(2)` and `fcntl` record locks operate on shared host kernel inodes and synchronize concurrent containers (as well as `devcontainer-entrypoint` and `devcontainer-task-runner` inside one container). Under `gVisor` (`--runtime=runsc`), advisory file locks remain local to each sandbox's Sentry kernel; mount language caches `:ro` when fanning out parallel `runsc` workers, while signed HTTP `PUT /upload` publication to host `ncps` works identically across concurrent `runc` and `runsc` containers without shared filesystem mounts.
 
 ---
 
@@ -144,7 +143,7 @@ Choose the host mapping that matches how coding agents are run on the host:
 
 Shared cache directories are writable by untrusted containers and may contain symlinks targeting host paths. **Never run host-side recursive deletion scripts or host package managers directly against container-writable cache directories.**
 
-Run `devcontainer-runtime prune-caches` inside an unprivileged `docker run --rm --network none` container mounting only `~/.local/state/devcontainers/cache/<id>` pools. Inside that container, host home directories do not exist, and `prune-caches` uses `os.lstat` / `O_DIRECTORY | O_NOFOLLOW` throughout so symlinks are unlinked directly without `chmod` or directory traversal.
+Run `prune-caches` inside an unprivileged `docker run --rm --network none --entrypoint /usr/bin/devcontainer-runtime` container mounting only `~/.local/state/devcontainers/cache/<id>` pools. Inside that container, host home directories do not exist, and `prune-caches` uses `os.lstat` / `O_DIRECTORY | O_NOFOLLOW` throughout so symlinks are unlinked directly without `chmod` or directory traversal.
 
 ---
 
@@ -157,7 +156,7 @@ Host wrappers launching `ghcr.io/hellodword/devcontainers-dev:latest` directly v
 | Image pinning                | Inspect the local tag once to resolve `.Id` and `Config.Labels["devcontainers.nix.cache-layout"]`, then invoke `docker run --pull=never` against that immutable image ID                                                    |
 | Workspace & `:ro` guards     | Mount the primary repository at `/workspaces/<repo>` (`-w /workspaces/<repo>`) and any additional peer repositories at `/workspaces/<peer>`, rejecting symlinked `.devcontainer` / `.devcontainer.json` paths (verifying physical resolution stays within the workspace) and overlaying `:ro` bind mounts on existing `.devcontainer`, root `.devcontainer.json`, and shared rule paths |
 | Cache pools                  | Validate `mounts[]` (`id`, `target` under `/home/vscode/` or `/var/cache/`, octal `mode`) and bind `~/.local/state/devcontainers/cache/<id>:<target>`                                                                       |
-| Runtime endpoints & timezone | Pass optional `DEVCONTAINER_LOCAL_CACHE_ADDR`, `DEVCONTAINER_HOST_STORE_CACHE_ADDR` (omitted under `--network=none`), and IANA `TZ`                                                                                         |
+| Runtime endpoints & timezone | Pass optional `DEVCONTAINER_HOST_STORE_CACHE_ADDR`, `DEVCONTAINER_SHARED_CACHE_ADDR` + `DEVCONTAINER_SHARED_CACHE_PUBKEY`, read-only `/run/devcontainer-nix-upload.key` mount (omitted under `--network=none`), and IANA `TZ` |
 
 Minimal standalone `docker run` invocation:
 
