@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}\Z")
+SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 MAX_LOCK_INPUT_HOPS = 256
 NOT_FOUND_PATTERNS = (
     "manifest unknown",
@@ -33,33 +34,62 @@ def parse_local_oci_digests(oci_dir: Path) -> dict[str, str]:
     index_path = oci_dir / "index.json"
     if not index_path.is_file():
         raise PublishError(f"Missing index.json in {oci_dir}")
-    index = json.loads(index_path.read_text(encoding="utf-8"))
-    digests: dict[str, str] = {}
-    for desc in index.get("manifests") or []:
-        annotations = desc.get("annotations") or {}
-        ref_name = annotations.get("org.opencontainers.image.ref.name")
-        if ref_name != "latest":
-            continue
-        expected_digest = desc.get("digest", "")
-        if not expected_digest.startswith("sha256:"):
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as err:
+        raise PublishError(f"Cannot read {index_path}: {err}") from err
+    if not isinstance(index, dict):
+        raise PublishError(f"Expected a JSON object in {index_path}")
+    manifests = index.get("manifests")
+    if not isinstance(manifests, list) or not manifests:
+        raise PublishError(f"Expected a non-empty manifests list in {index_path}")
+
+    seen_digests: set[str] = set()
+    latest_digest = None
+    for desc in manifests:
+        if not isinstance(desc, dict):
+            raise PublishError(f"Invalid manifest descriptor in {index_path}")
+        expected_digest = desc.get("digest")
+        if not isinstance(expected_digest, str) or not SHA256_DIGEST_RE.match(
+            expected_digest
+        ):
             raise PublishError(
-                f"Unsupported digest for {ref_name}: {expected_digest!r}"
+                f"Invalid manifest digest in {index_path}: {expected_digest!r}"
             )
         blob = oci_dir / "blobs" / "sha256" / expected_digest.split(":", 1)[1]
         if not blob.is_file():
-            raise PublishError(f"Missing manifest blob {blob} for {ref_name}")
-        raw = blob.read_bytes()
+            raise PublishError(f"Missing manifest blob {blob}")
+        try:
+            raw = blob.read_bytes()
+        except OSError as err:
+            raise PublishError(f"Cannot read manifest blob {blob}: {err}") from err
         actual_digest = "sha256:" + hashlib.sha256(raw).hexdigest()
         if actual_digest != expected_digest:
             raise PublishError(
-                f"Local OCI manifest digest mismatch for {ref_name}: {actual_digest} != {expected_digest}"
+                f"Local OCI manifest digest mismatch: {actual_digest} != {expected_digest}"
             )
-        digests[ref_name] = expected_digest
-    if set(digests) != {"latest"}:
+
+        annotations = desc.get("annotations")
+        if annotations is not None and not isinstance(annotations, dict):
+            raise PublishError(f"Invalid manifest annotations in {index_path}")
+        seen_digests.add(expected_digest)
+        ref_name = (annotations or {}).get("org.opencontainers.image.ref.name")
+        if ref_name == "latest":
+            if latest_digest is not None:
+                raise PublishError(
+                    f"Duplicate latest manifest descriptor in {index_path}"
+                )
+            latest_digest = expected_digest
+
+    if latest_digest is None:
         raise PublishError(
-            f"Expected latest manifest in {index_path}, got {sorted(digests)}"
+            f"Expected exactly one latest manifest descriptor in {index_path}"
         )
-    return digests
+    if len(seen_digests) != 1:
+        raise PublishError(
+            f"Expected a single manifest digest in {index_path}, got {sorted(seen_digests)}"
+        )
+    return {"latest": latest_digest}
 
 
 def read_locked_core_sha(flake_lock: Path) -> str:
@@ -357,8 +387,8 @@ def verify_release_image_labels(
     manifest_blob = oci_dir / "blobs" / "sha256" / manifest_digest.split(":", 1)[1]
     manifest = json.loads(manifest_blob.read_text(encoding="utf-8"))
     cfg_desc = manifest.get("config") or {}
-    cfg_digest = str(cfg_desc.get("digest") or "")
-    if not cfg_digest.startswith("sha256:"):
+    cfg_digest = cfg_desc.get("digest")
+    if not isinstance(cfg_digest, str) or not SHA256_DIGEST_RE.match(cfg_digest):
         raise PublishError(
             f"Unsupported config digest in {manifest_blob}: {cfg_digest!r}"
         )

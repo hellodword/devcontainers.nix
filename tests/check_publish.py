@@ -46,18 +46,15 @@ def make_zstd_layer(files: dict[str, bytes]) -> tuple[bytes, str]:
     return zstd.compress(uncompressed), diff_id
 
 
-def build_synthetic_oci_layout(
+def write_synthetic_manifest(
     dest: Path,
     *,
     commit_sha: str,
+    marker: str,
     dirty: str = "false",
-    marker: str = "v1",
-) -> dict[str, str]:
+) -> dict[str, object]:
     blobs = dest / "blobs" / "sha256"
     blobs.mkdir(parents=True, exist_ok=True)
-    (dest / "oci-layout").write_text(
-        json.dumps({"imageLayoutVersion": "1.0.0"}) + "\n", encoding="utf-8"
-    )
 
     def write_blob(raw: bytes) -> dict[str, object]:
         digest = sha256_bytes(raw)
@@ -114,17 +111,35 @@ def build_synthetic_oci_layout(
         "layers": [base_desc, top_desc],
     }
     manifest_raw = (json.dumps(manifest_obj, sort_keys=True) + "\n").encode("utf-8")
-    m_desc = {
+    return {
         **write_blob(manifest_raw),
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
         "annotations": {"org.opencontainers.image.ref.name": "latest"},
     }
 
+
+def write_oci_index(dest: Path, manifests: list[object]) -> None:
     (dest / "index.json").write_text(
-        json.dumps({"schemaVersion": 2, "manifests": [m_desc]}, indent=2) + "\n",
+        json.dumps({"schemaVersion": 2, "manifests": manifests}, indent=2) + "\n",
         encoding="utf-8",
     )
-    return {"latest": str(m_desc["digest"])}
+
+
+def build_synthetic_oci_layout(
+    dest: Path,
+    *,
+    commit_sha: str,
+    dirty: str = "false",
+    marker: str = "v1",
+) -> dict[str, str]:
+    latest = write_synthetic_manifest(
+        dest, commit_sha=commit_sha, dirty=dirty, marker=marker
+    )
+    (dest / "oci-layout").write_text(
+        json.dumps({"imageLayoutVersion": "1.0.0"}) + "\n", encoding="utf-8"
+    )
+    write_oci_index(dest, [latest])
+    return {"latest": str(latest["digest"])}
 
 
 def registry_messages(log_path: Path) -> Iterator[str]:
@@ -360,79 +375,21 @@ def verify_publish_state_machine(
     build_synthetic_oci_layout(
         oci_wrong_rev, commit_sha="0" * 40, dirty="false", marker="wrong-rev"
     )
+    latest = json.loads((oci_v1 / "index.json").read_text(encoding="utf-8"))[
+        "manifests"
+    ][0]
+    oci_duplicate = shutil.copytree(oci_v1, work_dir / "oci-duplicate")
+    write_oci_index(oci_duplicate, [latest, latest])
+    oci_multi = shutil.copytree(oci_v1, work_dir / "oci-multi")
+    other = write_synthetic_manifest(oci_multi, commit_sha=sha1, marker="other")
+    del other["annotations"]
+    write_oci_index(oci_multi, [latest, other])
 
     with local_oci_registry(work_dir) as registry_addr:
         repo_name = "hellodword/devcontainers-dev"
         summary_md = work_dir / "summary-1.md"
-
-        # 0. Reject dirty OCI build and mismatched revision label before touching remote registry.
-        dirty_res = subprocess.run(
-            [
-                str(publish_bin),
-                "--oci-dir",
-                str(oci_dirty),
-                "--registry",
-                registry_addr,
-                "--repository",
-                repo_name,
-                "--commit-sha",
-                sha1,
-                "--git-remote",
-                str(bare_remote),
-                "--flake-lock",
-                str(REPO_ROOT / "flake.lock"),
-                "--tls-verify",
-                "false",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-        assert dirty_res.returncode != 0, "Expected dirty OCI build to be rejected"
-        assert "Refusing to publish dirty OCI build" in dirty_res.stderr, (
-            dirty_res.stderr
-        )
-
-        wrong_rev_res = subprocess.run(
-            [
-                str(publish_bin),
-                "--oci-dir",
-                str(oci_wrong_rev),
-                "--registry",
-                registry_addr,
-                "--repository",
-                repo_name,
-                "--commit-sha",
-                sha1,
-                "--git-remote",
-                str(bare_remote),
-                "--flake-lock",
-                str(REPO_ROOT / "flake.lock"),
-                "--tls-verify",
-                "false",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-        assert wrong_rev_res.returncode != 0, (
-            "Expected mismatched revision OCI build to be rejected"
-        )
-        assert "org.opencontainers.image.revision" in wrong_rev_res.stderr, (
-            wrong_rev_res.stderr
-        )
-
         repo_lock = REPO_ROOT / "flake.lock"
-        lock_data = json.loads(repo_lock.read_text(encoding="utf-8"))
-        locked_core_sha = lock_data["nodes"][
-            lock_data["nodes"][lock_data.get("root", "root")]["inputs"]["core"]
-        ]["locked"]["rev"]
-        drifted_action_sha = ("b" if locked_core_sha[0] != "b" else "c") * 40
-        publish_args = [
-            "--oci-dir",
-            str(oci_v1),
+        target_args = [
             "--registry",
             registry_addr,
             "--repository",
@@ -444,6 +401,42 @@ def verify_publish_state_machine(
             "--tls-verify",
             "false",
         ]
+
+        # 0. Reject invalid local layouts before any registry request.
+        registry_log = work_dir / "registry.log"
+        log_offset = registry_log.stat().st_size
+        for layout, error in (
+            (oci_dirty, "Refusing to publish dirty OCI build"),
+            (oci_wrong_rev, "org.opencontainers.image.revision"),
+            (oci_duplicate, "Duplicate latest manifest descriptor"),
+            (oci_multi, "Expected a single manifest digest"),
+        ):
+            rejected = subprocess.run(
+                [
+                    str(publish_bin),
+                    "--oci-dir",
+                    str(layout),
+                    *target_args,
+                    "--flake-lock",
+                    str(repo_lock),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            assert rejected.returncode == 2 and error in rejected.stderr, (
+                layout,
+                rejected,
+            )
+            assert b"/v2/" not in registry_log.read_bytes()[log_offset:], layout
+
+        lock_data = json.loads(repo_lock.read_text(encoding="utf-8"))
+        locked_core_sha = lock_data["nodes"][
+            lock_data["nodes"][lock_data.get("root", "root")]["inputs"]["core"]
+        ]["locked"]["rev"]
+        drifted_action_sha = ("b" if locked_core_sha[0] != "b" else "c") * 40
+        publish_args = ["--oci-dir", str(oci_v1), *target_args]
         rejected_pins = [
             (path, locked_core_sha, "valid locked core revision")
             for path in invalid_core_locks(work_dir)
@@ -485,6 +478,9 @@ def verify_publish_state_machine(
         )
         assert res1["coreSha"] == locked_core_sha, res1
         assert res1["actionSha"] == locked_core_sha, res1
+        assert b"/v2/" in registry_log.read_bytes()[log_offset:], (
+            "Missing registry access log"
+        )
         for tag in (f"sha-{sha1}", "latest"):
             assert res1["tags"][tag]["status"] == "published", res1
             assert (
