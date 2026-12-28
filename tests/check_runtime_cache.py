@@ -142,6 +142,10 @@ def test_init_readiness(work_dir: Path) -> None:
             assert ready.read_bytes() == b"67890\n"
         waiter.result(timeout=5)
 
+        with state.init_lock(environ):
+            waiter = pool.submit(wait_for_ready, 0.01)
+            assert isinstance(waiter.exception(timeout=5), state.StateError)
+
     ready.unlink()
     try:
         wait_for_ready(timeout=0.01)

@@ -310,6 +310,8 @@ core.lib.testing.mkTest pkgs (_: {
               as_desktop(
                   f"docker exec {cname} bash -euo pipefail -c "
                   + q(
+                      'test "$(cat /proc/1/comm)" = tini && '
+                      'pgrep -x -P 1 sleep >/dev/null && '
                       'test "$LANG" = en_US.UTF-8 && '
                       'test -r "$LOCALE_ARCHIVE" && '
                       'test -r "$SSL_CERT_FILE" && '
@@ -788,10 +790,19 @@ core.lib.testing.mkTest pkgs (_: {
               ]
           )
 
+          cache_ready = (
+              "set -euo pipefail; "
+              "conf=/home/vscode/.local/state/devcontainer/nix-local-cache.conf; "
+              'until grep -Fq "http://$DEVCONTAINER_SHARED_CACHE_ADDR?priority=30" "$conf" 2>/dev/null; do '
+              "(( SECONDS < 30 )) || { echo 'Timed out waiting for ncps configuration' >&2; exit 1; }; "
+              "devcontainer-runtime refresh-local-cache; "
+              "done; "
+          )
+
           def mk_writer_cmd(tag: str) -> str:
               return (
-                  "set -euo pipefail; "
-                  "grep -Fq 'post-build-hook' /home/vscode/.local/state/devcontainer/nix-local-cache.conf; "
+                  cache_ready
+                  + 'grep -Fq "post-build-hook" "$conf"; '
                   f"printf '%s' {q(shared_drv_expr)} > /tmp/shared-drv.nix; "
                   f"for t in cross-runtime {tag}; do "
                   'out=$(nix build --impure --no-substitute --print-out-paths --no-link --file /tmp/shared-drv.nix --argstr tag "$t"); '
@@ -800,10 +811,8 @@ core.lib.testing.mkTest pkgs (_: {
               )
 
           shared_subst_cmd = (
-              "set -euo pipefail; "
-              "conf=/home/vscode/.local/state/devcontainer/nix-local-cache.conf; "
-              'test -f "$conf"; '
-              '! grep -Fq "trusted=1" "$conf"; '
+              cache_ready
+              + '! grep -Fq "trusted=1" "$conf"; '
               '! grep -Fq "post-build-hook" "$conf"; '
               'test "$(nix config show require-sigs)" = true; '
               f"printf '%s' {q(shared_drv_expr)} > /tmp/shared-drv.nix; "

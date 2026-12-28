@@ -6,12 +6,14 @@ import http.client
 import os
 import re
 import secrets
+import socket
 import stat
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
+from threading import Thread
 
 DEFAULT_UPLOAD_KEY_PATH = Path("/run/devcontainer-nix-upload.key")
 LOCAL_CACHE_PROBE_TIMEOUT = 0.1
@@ -235,7 +237,7 @@ def init_lock(environ: dict[str, str], *, exclusive: bool = True):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise StateError("initialization lock must be a regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)
@@ -275,7 +277,9 @@ def wait_for_init_ready(
     ready = init_state_dir(environ) / ".init.ready"
     deadline = time.monotonic() + timeout
     while True:
-        with init_lock(environ, exclusive=False):
+        with suppress(BlockingIOError), init_lock(environ, exclusive=False):
+            if timeout != 0 and time.monotonic() >= deadline:
+                break
             if not pid1_is_entrypoint(pid1_cmdline_path):
                 return
             token = pid1_boot_token(pid1_stat_path)
@@ -286,11 +290,10 @@ def wait_for_init_ready(
             ):
                 return
         # PID 1 may still be about to take the exclusive lock.
-        if time.monotonic() >= deadline:
-            raise StateError(
-                "timed out waiting for devcontainer-entrypoint initialization"
-            )
-        time.sleep(0.01)
+        if (remaining := deadline - time.monotonic()) <= 0:
+            break
+        time.sleep(min(0.01, remaining))
+    raise StateError("timed out waiting for devcontainer-entrypoint initialization")
 
 
 def ensure_xdg(environ: dict[str, str], runtime_dir: str | None = None) -> None:
@@ -383,17 +386,37 @@ def has_non_loopback_interface(
 
 
 def probe_nix_http_cache(host: str, port: int, formatted: str, timeout: float) -> bool:
-    try:
-        with closing(http.client.HTTPConnection(host, port, timeout=timeout)) as conn:
-            headers = {"Host": formatted, "Connection": "close"}
-            conn.request("GET", "/nix-cache-info", headers=headers)
+    deadline = time.monotonic() + timeout
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    valid = False
+
+    def probe() -> None:
+        nonlocal valid
+        with suppress(OSError, http.client.HTTPException), closing(conn):
+            conn.request(
+                "GET",
+                "/nix-cache-info",
+                headers={"Host": formatted, "Connection": "close"},
+            )
+            if (sock := conn.sock) is not None:
+                sock.settimeout(max(0.001, deadline - time.monotonic()))
             with conn.getresponse() as response:
-                return response.status == 200 and any(
-                    line.strip() == b"StoreDir: /nix/store"
-                    for line in response.read(4096).splitlines()
+                valid = (
+                    response.status == 200
+                    and any(
+                        line.strip() == b"StoreDir: /nix/store"
+                        for line in response.read(4096).splitlines()
+                    )
+                    and time.monotonic() < deadline
                 )
-    except (OSError, http.client.HTTPException):
-        return False
+
+    worker = Thread(target=probe, daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive() and (sock := conn.sock) is not None:
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+    return valid
 
 
 def _atomic_write_text(path: Path, content: str) -> None:

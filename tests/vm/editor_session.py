@@ -247,26 +247,24 @@ def execute_in_integrated_terminal(
     for path in (started_file, error_file, report_file):
         path.unlink(missing_ok=True)
     workbench = page.locator(".monaco-workbench")
-    term_regex = re.compile(r"^Terminal \d+\b")
+    box = page.get_by_role("textbox", name=re.compile(r"^Terminal \d+\b")).last
     open_deadline = time.monotonic() + 60.0
     while True:
-        with suppress(PlaywrightError):
-            if page.get_by_role("textbox", name=term_regex).last.is_visible():
-                break
         if time.monotonic() >= open_deadline:
-            raise failure("Integrated terminal did not become visible within 60s")
+            raise failure("Integrated terminal did not become ready within 60s")
         with suppress(PlaywrightError):
-            workbench.click(position={"x": 8, "y": 8}, timeout=3000)
-            page.keyboard.press("Control+Shift+Backquote")
-            page.get_by_role("textbox", name=term_regex).last.wait_for(
-                state="visible",
-                timeout=8000,
-            )
+            if not box.is_visible():
+                workbench.click(position={"x": 8, "y": 8}, timeout=3000)
+                page.keyboard.press("Control+Shift+Backquote")
+                box.wait_for(state="visible", timeout=8000)
+            box.click(timeout=3000)
+            box.focus(timeout=3000)
+            expect(box).to_be_focused(timeout=5000)
             break
         time.sleep(0.5)
 
+    page.keyboard.type(f"\n{command}\n", delay=15)
     deadline = time.monotonic() + timeout
-    next_send = 0.0
     while True:
         if report_file.exists():
             try:
@@ -292,17 +290,6 @@ def execute_in_integrated_terminal(
             raise failure("Invalid terminal report format")
         if time.monotonic() >= deadline:
             break
-        if not started_file.exists() and time.monotonic() >= next_send:
-            with suppress(PlaywrightError):
-                box = page.get_by_role("textbox", name=term_regex).last
-                box.click(timeout=3000)
-                box.focus(timeout=3000)
-                expect(box).to_be_focused(timeout=5000)
-                page.keyboard.type(f"\n{command}\n", delay=15)
-                next_send = time.monotonic() + 5.0
-                time.sleep(0.5)
-                continue
-            next_send = time.monotonic() + 1.0
         time.sleep(0.5)
     if not started_file.exists():
         raise failure(f"Terminal verification did not start within {timeout}s")
